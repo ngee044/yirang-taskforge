@@ -62,7 +62,7 @@ def main() -> None:
         attributes = response["Attributes"]
         return int(attributes["ApproximateNumberOfMessages"]) + int(attributes["ApproximateNumberOfMessagesNotVisible"])
 
-    def send(job_id: str, task_name: str | None) -> None:
+    def send(job_id: str, task_name: str | None, **fields: object) -> None:
         message: dict[str, object] = {
             "job_id": job_id,
             "mode": "execute",
@@ -72,6 +72,7 @@ def main() -> None:
         }
         if task_name is not None:
             message["task"] = {"name": task_name, "arguments": []}
+        message.update(fields)
         sqs(
             "send-message",
             "--queue-url",
@@ -205,6 +206,28 @@ def main() -> None:
             assert redis("GET", "task_catalog") == catalog and redis("TTL", "task_catalog") == "-1"
             docker("exec", worker_name, "test", "!", "-e", dlq_entry)
             print("PASS: schema failures preserve terminal jobs and catalog; new failures clear the DLQ")
+
+            # S3에서는 유효하지만 워커 파일시스템에는 만들 수 없는 이름입니다.
+            file_job = str(uuid.uuid4())
+            key = f"jobs/{file_job}/inputs/" + "x" * 256
+            target = ("--bucket", "taskforge-jobs", "--key", key)
+            docker("exec", localstack, "awslocal", "s3api", "put-object", *target)
+            try:
+                send(
+                    file_job,
+                    "success",
+                    download_s3=[{"bucket": "taskforge-jobs", "key": key, "method": "GET"}],
+                    dlq_try_count=3,
+                )
+                wait_for(lambda: queue_size() == 0, "local input failure ACK")
+                result = document(file_job)
+                assert result["status"] == "failed" and result["retry_count"] == 4, result
+                assert "cannot save input" in str(result["failure_reason"])
+                assert "result_download_url" not in result
+                docker("exec", worker_name, "test", "!", "-e", f"{configuration['dlq_path']}/{file_job}.json")
+                print("PASS: missing local input prevents execution and preserves the retry limit")
+            finally:
+                docker("exec", localstack, "awslocal", "s3api", "delete-object", *target)
 
             docker("stop", "-t", "30", worker_name)
             exit_code = json.loads(docker("inspect", worker_name))[0]["State"]["ExitCode"]

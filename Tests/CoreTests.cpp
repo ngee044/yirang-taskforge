@@ -75,6 +75,20 @@ namespace
 		invalid = message;
 		invalid["download_s3"] = boost::json::array{ boost::json::object{ { "key", "file" }, { "method", "GET" } } };
 		require(!MessageValidation::validate_request(invalid), "download without bucket accepted");
+
+		auto input = boost::json::object{ { "bucket", "inputs" }, { "key", "a/file" }, { "method", "GET" } };
+		message["download_s3"] = boost::json::array{ input };
+		require(MessageValidation::validate_request(message).has_value(), "valid download rejected");
+		for (const auto& key : { "a/", "a/.", "a/..", "b/file" })
+		{
+			invalid = message;
+			input["key"] = key;
+			invalid["download_s3"].as_array().push_back(input);
+			require(!MessageValidation::validate_request(invalid), "invalid or duplicate local filename accepted");
+		}
+		invalid = message;
+		invalid["download_s3"].as_array()[0].as_object()["key"] = boost::json::parse(R"("a/file\u0000x")");
+		require(!MessageValidation::validate_request(invalid), "truncated object key accepted");
 	}
 
 	auto test_dlq(void) -> void

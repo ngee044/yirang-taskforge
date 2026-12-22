@@ -2,25 +2,36 @@
 
 from __future__ import annotations
 
+from typing import Annotated
+
 from pydantic import BaseModel, Field, field_validator
+
+NulFreeString = Annotated[str, Field(pattern=r"^[^\x00]*$")]
 
 
 class InputFile(BaseModel):
-    filename: str = Field(min_length=1, max_length=255)
+    filename: NulFreeString = Field(min_length=1, max_length=255)
 
     @field_validator("filename")
     @classmethod
     def reject_path_traversal(cls, value: str) -> str:
-        if "/" in value or "\\" in value or ".." in value:
-            raise ValueError("filename must not contain path separators")
+        if value == "." or "/" in value or "\\" in value or ".." in value:
+            raise ValueError("invalid input filename")
         return value
 
 
 class CreateJobRequest(BaseModel):
-    task_name: str = Field(min_length=1, max_length=128)
-    arguments: list[str] = Field(default_factory=list)
+    task_name: NulFreeString = Field(min_length=1, max_length=128)
+    arguments: list[NulFreeString] = Field(default_factory=list)
     input_files: list[InputFile] = Field(default_factory=list)
-    timeout_sec: int | None = Field(default=None, ge=1, le=3600)
+    timeout_sec: int | None = Field(default=None, strict=True, ge=1, le=3600)
+
+    @field_validator("input_files")
+    @classmethod
+    def unique_filenames(cls, files: list[InputFile]) -> list[InputFile]:
+        if len({file.filename for file in files}) != len(files):
+            raise ValueError("input filenames must be unique")
+        return files
 
 
 class UploadURL(BaseModel):

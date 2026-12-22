@@ -29,10 +29,8 @@ type inputFileDTO struct {
 }
 
 type createJobDTO struct {
-	// max=128 is the contract A-1 constraint; without it the worker accepts the job
-	// and only fails it seconds later after burning the whole retry budget.
 	TaskName   string         `json:"task_name" binding:"required,max=128"`
-	Arguments  []string       `json:"arguments"`
+	Arguments  []*string      `json:"arguments"`
 	InputFiles []inputFileDTO `json:"input_files"`
 	// A pointer lets an explicit 0 reach gte=1; with a plain int omitempty treats 0 as absent.
 	TimeoutSec *int `json:"timeout_sec" binding:"omitempty,gte=1,lte=3600"`
@@ -40,7 +38,8 @@ type createJobDTO struct {
 
 // Create handles POST /api/v1/jobs and replies 202 with presigned upload URLs.
 func (h *JobsHandler) Create(c *gin.Context) {
-	var dto createJobDTO
+	// Omitted arrays stay empty. JSON null resets a slice or an argument pointer to nil.
+	dto := createJobDTO{Arguments: []*string{}, InputFiles: []inputFileDTO{}}
 	if err := c.ShouldBindJSON(&dto); err != nil {
 		// The binder's message names Go struct fields and types, which leaks internals (NFR-SEC-03).
 		slog.Warn("create job binding failed", "error", err)
@@ -48,13 +47,29 @@ func (h *JobsHandler) Create(c *gin.Context) {
 		return
 	}
 
-	filenames := make([]string, 0, len(dto.InputFiles))
-	for _, file := range dto.InputFiles {
-		if !validFilename(file.Filename) {
-			response.Error(c, http.StatusBadRequest, "invalid_filename",
-				"filename must not be empty or contain path separators")
+	if dto.Arguments == nil || dto.InputFiles == nil || strings.ContainsRune(dto.TaskName, '\x00') {
+		response.Error(c, http.StatusBadRequest, "invalid_request", "request body is invalid")
+		return
+	}
+
+	arguments := make([]string, 0, len(dto.Arguments))
+	for _, arg := range dto.Arguments {
+		if arg == nil || strings.ContainsRune(*arg, '\x00') {
+			response.Error(c, http.StatusBadRequest, "invalid_request", "arguments must be strings without NUL")
 			return
 		}
+		arguments = append(arguments, *arg)
+	}
+
+	filenames := make([]string, 0, len(dto.InputFiles))
+	seen := make(map[string]bool, len(dto.InputFiles))
+	for _, file := range dto.InputFiles {
+		if !validFilename(file.Filename) || seen[file.Filename] {
+			response.Error(c, http.StatusBadRequest, "invalid_filename",
+				"input filenames must be valid and unique")
+			return
+		}
+		seen[file.Filename] = true
 		filenames = append(filenames, file.Filename)
 	}
 
@@ -65,7 +80,7 @@ func (h *JobsHandler) Create(c *gin.Context) {
 
 	result, err := h.jobs.CreateJob(c.Request.Context(), service.CreateJobInput{
 		TaskName:   dto.TaskName,
-		Arguments:  dto.Arguments,
+		Arguments:  arguments,
 		InputFiles: filenames,
 		TimeoutSec: timeoutSec,
 	})
@@ -114,10 +129,10 @@ func validJobID(jobID string) bool {
 
 // validFilename rejects empty names and path traversal attempts.
 func validFilename(filename string) bool {
-	if filename == "" || len(filename) > 255 {
+	if filename == "" || filename == "." || len(filename) > 255 {
 		return false
 	}
-	if strings.ContainsAny(filename, "/\\") {
+	if strings.ContainsAny(filename, "/\\\x00") {
 		return false
 	}
 	if strings.Contains(filename, "..") {

@@ -104,8 +104,7 @@ describe('JobsService', () => {
   it('omits an explicit null timeout_sec from the queue message', async () => {
     const { service, sentBodies } = makeService();
 
-    // ValidationPipe의 @IsOptional은 null을 통과시키므로 런타임에는 null이 도달한다
-    await service.createJob({ task_name: 'wordcount', timeout_sec: null as unknown as number });
+    await service.createJob({ task_name: 'wordcount', timeout_sec: null });
 
     const message = JSON.parse(sentBodies[0]) as { task: Record<string, unknown> };
     expect(message.task).toEqual({ name: 'wordcount', arguments: [] });

@@ -1,11 +1,18 @@
 #include "MessageValidation.h"
 
 #include <algorithm>
+#include <filesystem>
 #include <format>
+#include <unordered_set>
 
 namespace
 {
 	constexpr size_t job_id_max_length = 64;
+
+	auto is_nonempty_text(const boost::json::value* value) -> bool
+	{
+		return value != nullptr && value->is_string() && !value->as_string().empty() && value->as_string().find('\0') == boost::json::string::npos;
+	}
 }
 
 auto MessageValidation::is_valid_job_id(std::string_view job_id) -> bool
@@ -53,13 +60,9 @@ auto MessageValidation::validate_request(const boost::json::object& message) -> 
 	}
 
 	const auto& task = message.at("task").as_object();
-	if (!task.contains("name") || !task.at("name").is_string() || task.at("name").as_string().empty())
+	if (!is_nonempty_text(task.if_contains("name")))
 	{
-		return std::unexpected("task.name is required and must be a non-empty string");
-	}
-	if (task.at("name").as_string().find('\0') != boost::json::string::npos)
-	{
-		return std::unexpected("task.name must not contain NUL");
+		return std::unexpected("task.name must be a non-empty string without NUL");
 	}
 
 	if (task.contains("arguments"))
@@ -88,6 +91,7 @@ auto MessageValidation::validate_request(const boost::json::object& message) -> 
 		return std::unexpected("download_s3 is required and must be an array");
 	}
 
+	std::unordered_set<std::string> filenames;
 	for (const auto& entry : message.at("download_s3").as_array())
 	{
 		if (!entry.is_object())
@@ -95,15 +99,22 @@ auto MessageValidation::validate_request(const boost::json::object& message) -> 
 			return std::unexpected("download_s3 entries must be objects");
 		}
 
-		auto entry_object = entry.as_object();
-		if (!entry_object.contains("bucket") || !entry_object.at("bucket").is_string() || entry_object.at("bucket").as_string().empty())
+		const auto& entry_object = entry.as_object();
+		if (!is_nonempty_text(entry_object.if_contains("bucket")))
 		{
-			return std::unexpected("download_s3.bucket is required and must be a non-empty string");
+			return std::unexpected("download_s3.bucket must be a non-empty string without NUL");
 		}
 
-		if (!entry_object.contains("key") || !entry_object.at("key").is_string() || entry_object.at("key").as_string().empty())
+		if (!is_nonempty_text(entry_object.if_contains("key")))
 		{
-			return std::unexpected("download_s3.key is required and must be a non-empty string");
+			return std::unexpected("download_s3.key must be a non-empty string without NUL");
+		}
+
+		// S3 경로가 달라도 워커는 모든 입력을 한 디렉터리에 저장합니다.
+		auto filename = std::filesystem::path(entry_object.at("key").as_string().c_str()).filename().string();
+		if (filename.empty() || filename == "." || filename == ".." || !filenames.insert(filename).second)
+		{
+			return std::unexpected("download_s3 keys must have distinct file names");
 		}
 
 		if (!entry_object.contains("method") || !entry_object.at("method").is_string())
@@ -112,9 +123,9 @@ auto MessageValidation::validate_request(const boost::json::object& message) -> 
 		}
 	}
 
-	if (!message.contains("output_prefix") || !message.at("output_prefix").is_string() || message.at("output_prefix").as_string().empty())
+	if (!is_nonempty_text(message.if_contains("output_prefix")))
 	{
-		return std::unexpected("output_prefix is required and must be a non-empty string");
+		return std::unexpected("output_prefix must be a non-empty string without NUL");
 	}
 
 	return {};

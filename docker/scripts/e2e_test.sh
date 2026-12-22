@@ -83,7 +83,7 @@ test_api() {
     local created http_code response
     response="$(curl -s -w '\n%{http_code}' -X POST "http://${HOST}:${port}/api/v1/jobs" \
         -H 'Content-Type: application/json' \
-        -d '{"task_name":"wordcount","input_files":[{"filename":"hello.txt"}]}')"
+        -d '{"task_name":"wordcount","arguments":[""],"input_files":[{"filename":"hello.txt"}],"timeout_sec":null}')"
     http_code="$(printf '%s' "${response}" | tail -1)"
     created="$(printf '%s' "${response}" | sed '$d')"
 
@@ -139,8 +139,38 @@ test_api() {
     fi
 }
 
+test_invalid_requests() {
+    local name="$1" port="$2" expected=400 body code
+    if [ "$name" = python ]; then
+        expected=422
+    fi
+    local cases=(
+        '{"task_name":"wordcount","timeout_sec":true}'
+        '{"task_name":"wordcount","timeout_sec":"30"}'
+        '{"task_name":"wordcount","arguments":null}'
+        '{"task_name":"wordcount","arguments":[null]}'
+        '{"task_name":"wordcount","input_files":null}'
+        '{"task_name":"wordcount","input_files":[[]]}'
+        '{"task_name":"wordcount","input_files":[{"filename":"."}]}'
+        '{"task_name":"wordcount","input_files":[{"filename":"../x"}]}'
+        '{"task_name":"wordcount","input_files":[{"filename":"a"},{"filename":"a"}]}'
+        '{"task_name":"wordcount\u0000other"}'
+        '{"task_name":"wordcount","arguments":["a\u0000b"]}'
+        '{"task_name":"wordcount","input_files":[{"filename":"a\u0000b"}]}'
+    )
+    for body in "${cases[@]}"; do
+        code="$(curl -sS --max-time 10 -o /dev/null -w '%{http_code}' \
+            -H 'Content-Type: application/json' -d "$body" "http://${HOST}:${port}/api/v1/jobs")"
+        if [ "$code" = "$expected" ]; then
+            pass "$name: rejected $body"
+        else
+            fail "$name: expected $expected for $body, got $code"
+        fi
+    done
+}
+
 test_unregistered_task() {
-    # 미등록 태스크는 재시도 소진 후 failed 로 전이해야 한다 (go API로 1회 확인)
+    # 미등록 태스크는 재시도 없이 failed로 전이합니다.
     local port=8080
     log "=== failure case (unregistered task) ==="
 
@@ -159,8 +189,8 @@ test_unregistered_task() {
     job_id="$(json_get "${created}" "j['data']['job_id']")"
     final="$(poll_status "${port}" "${job_id}")"
     status="$(json_get "${final}" "j['data']['status']")"
-    if [ "${status}" = "failed" ]; then
-        pass "unregistered task transitioned to failed"
+    if [ "${status}" = "failed" ] && [ "$(json_get "$final" "'retry_count' not in j['data'] and 'whitelist' in j['data']['failure_reason']")" = True ]; then
+        pass "unregistered task failed without retry"
     else
         fail "unregistered task expected failed, got ${status}: ${final}"
     fi
@@ -173,6 +203,10 @@ for entry in "${APIS[@]}"; do
 done
 
 test_unregistered_task
+
+for entry in "${APIS[@]}"; do
+    test_invalid_requests "${entry%%:*}" "${entry##*:}"
+done
 
 log "==============================="
 log "PASS=${PASS_COUNT} FAIL=${FAIL_COUNT}"

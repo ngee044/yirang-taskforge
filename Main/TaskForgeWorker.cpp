@@ -87,17 +87,6 @@ namespace
 		return buffer;
 	}
 
-	auto key_filename(const std::string& object_key) -> std::string
-	{
-		auto separator = object_key.find_last_of('/');
-		if (separator == std::string::npos)
-		{
-			return object_key;
-		}
-
-		return object_key.substr(separator + 1);
-	}
-
 	// 작업별 임시 디렉토리를 만들고 스코프 종료 시 재귀 삭제하는 가드
 	struct TempDirGuard
 	{
@@ -546,11 +535,11 @@ auto TaskForgeWorker::download_inputs(const boost::json::object& message, const 
 {
 	for (const auto& entry : message.at("download_s3").as_array())
 	{
-		auto entry_object = entry.as_object();
+		const auto& entry_object = entry.as_object();
 		std::string bucket = entry_object.at("bucket").as_string().c_str();
 		std::string object_key = entry_object.at("key").as_string().c_str();
 
-		auto local_path = inputs_dir / key_filename(object_key);
+		auto local_path = inputs_dir / std::filesystem::path(object_key).filename();
 
 		std::string last_error = "";
 		bool succeeded = false;
@@ -559,6 +548,12 @@ auto TaskForgeWorker::download_inputs(const boost::json::object& message, const 
 			auto downloaded = s3_client_->download_file(Aws::String(bucket.c_str()), Aws::String(object_key.c_str()), Aws::String(local_path.string().c_str()));
 			if (downloaded)
 			{
+				// CppToolkit은 GetObject가 성공하면 로컬 파일 생성 실패도 성공으로 반환합니다.
+				std::error_code error;
+				if (!std::filesystem::is_regular_file(local_path, error))
+				{
+					return std::unexpected(std::format("cannot save input [{}]", object_key));
+				}
 				succeeded = true;
 				break;
 			}
