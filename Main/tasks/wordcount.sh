@@ -11,7 +11,7 @@ found=0
 for input_file in "${inputs_dir}"/*; do
     [ -f "${input_file}" ] || continue
     found=1
-    base_name="$(basename "${input_file}")"
+    base_name="${input_file##*/}"
     word_count="$(wc -w < "${input_file}" | tr -d '[:space:]')"
     echo "${word_count}" > "${outputs_dir}/${base_name}.wordcount.txt"
     echo "wordcount: ${base_name} -> ${word_count} words"
