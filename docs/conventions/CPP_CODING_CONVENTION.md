@@ -3,12 +3,12 @@
 | 항목 | 내용 |
 |---|---|
 | 문서 ID | YTF-CONV-001 |
-| 버전 | 1.2.0 |
+| 버전 | 1.2.1 |
 | 기준 표준 | C++23, 프로젝트 코드 규약 |
 | 작성일 | 2026-11-07 (현행화 판) |
-| 최종 수정일 | 2026-11-07 |
+| 최종 수정일 | 2026-12-23 |
 | 상태 | Active — 사용자 승인 여부를 뜻하지 않음 |
-| 대상 커밋 | `21888c7` |
+| 대상 커밋 | `3e615c8` |
 
 > 본 문서는 **CppToolkit 및 그 소비 애플리케이션에 실제로 적용된 관례를 추출·일반화한 규약**으로, yirang-taskforge의 `Main`(TaskForgeWorker)에 적용합니다. (`basic-ai-agent-guideline/cpp_guideline`에서 도입) 규약 자체(C++23, `.clang-format` 설정, 후행 반환 타입, `std::expected` 오류 규약과 외부 API 반환형, `#pragma once`, 명명 규칙 등)는 보편 규칙이므로 그대로 유지합니다. 새 코드는 본 문서를 따르고, 기존 코드를 수정할 때는 주변 코드의 스타일에 맞춥니다. 신규 규칙 제안은 PR 논의를 통해 본 문서를 갱신한 뒤 적용합니다.
 
@@ -288,11 +288,11 @@ public:
 - **잡 본문에서 같은 풀의 `start()`/`stop()`/`remove_workers()` 호출을 금지합니다.** 다른 스레드의 `stop()`이 `lifecycle_mutex_`를 보유한 채 해당 잡을 join하면, 잡의 라이프사이클 호출이 뮤텍스를 기다려 교착할 수 있습니다. 자기 워커에 대한 stop/remove에는 self-join 위험도 있습니다. `start()`는 경합이 없으면 `already started`를 반환하며 join하지 않습니다. 호출 금지 규약과 실제 교착 조건을 구분합니다.
 - 위 동작은 이 프로젝트가 고정한 CppToolkit 체크아웃 기준입니다. 다른 세대의 stop/push에도 같은 잠금 순서가 있다고 추정하지 말고 헤더·구현을 다시 확인합니다.
 
-현재 앱은 (A) 패턴을 사용합니다. `Main/TaskForgeWorker.h:34`의 protected `dlq_backlog_monitor`, `Main/TaskForgeWorker.cpp:381`의 한 줄 위임과 동일 Job 제목, `:398`의 조건 변수 대기, `:188`의 플래그 하강·통지·종료 순서를 함께 확인합니다. 자기 재등록 패턴은 현재 앱에서 사용하지 않습니다.
+현재 앱은 (A) 패턴을 사용합니다. `Main/TaskForgeWorker.h:35`의 protected `dlq_backlog_monitor`, `Main/TaskForgeWorker.cpp:423`의 한 줄 위임과 동일 Job 제목, `:437`의 조건 변수 대기, `:223`의 플래그 하강·통지·종료 순서를 함께 확인합니다. 자기 재등록 패턴은 현재 앱에서 사용하지 않습니다.
 
 ### 11.2 ThreadPool API 확정 사실 (CppToolkit)
 
-아래는 체크아웃 `a3392056bc9177b1fd5d94e57296f6b42718261c`의 CppToolkit `ThreadPool/` 헤더·구현으로 확인한 동작입니다. 근거는 `ThreadPool.cpp:51`, `:88`, `:265`, `JobPool.cpp:121`, `:180`, `Job.cpp:281`, `:286`, `ThreadWorker.cpp:211`입니다. 넘겨짚지 말고 이 표를 기준으로 사용하며, 프로젝트별 타겟명·반환 타입 매핑은 각 모듈의 `<모듈>/CMakeLists.txt`의 `set(LIBRARY_NAME …)`을 직접 확인합니다.
+아래는 체크아웃 `a3392056bc9177b1fd5d94e57296f6b42718261c`의 CppToolkit `ThreadPool/` 헤더·구현으로 확인한 동작입니다. 근거는 `ThreadPool.cpp:51`, `:88`, `:265`, `JobPool.cpp:122`, `:173`, `Job.cpp:281`, `:286`, `ThreadWorker.cpp:195`입니다. 넘겨짚지 말고 이 표를 기준으로 사용하며, 프로젝트별 타겟명·반환 타입 매핑은 각 모듈의 `<모듈>/CMakeLists.txt`의 `set(LIBRARY_NAME …)`을 직접 확인합니다.
 
 **종료 (`stop`)**
 
@@ -495,3 +495,4 @@ namespace TaskForge
 | 초기 CppToolkit 적용판 | 이전 판 | 초기 작성 및 누적 검증 기록 |
 | 1.1.0 | 2026-11-07 | 기존 명명·포맷·수명주기 기준 유지; expected·Logger·ThreadPool 실제 API와 프로젝트 모듈 범위 정정 |
 | 1.2.0 | 2026-11-07 | 공통 원본 §11.1/11.2·부록B를 체크아웃 API로 검증해 전파, 상주 잡 종료·리뷰 기준 강화 |
+| 1.2.1 | 2026-12-23 | 상주 작업 예시와 ThreadPool 구현 근거의 행 번호 정정 |
