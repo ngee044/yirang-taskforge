@@ -7,11 +7,14 @@
 #include "ThreadWorker.h"
 
 #include <aws/core/http/Scheme.h>
+#include <aws/s3/model/GetObjectRequest.h>
 
 #include <chrono>
+#include <cstdint>
 #include <cstdlib>
 #include <ctime>
 #include <format>
+#include <fstream>
 #include <random>
 #include <thread>
 
@@ -47,6 +50,27 @@ namespace
 		std::uniform_int_distribution<long long> distribution(0, capped / 2);
 
 		return std::chrono::milliseconds(capped + distribution(generator));
+	}
+
+	// CppToolkit의 download_file은 로컬 쓰기 결과와 응답 길이를 반환하지 않습니다.
+	auto fetch_input(const Aws::S3::S3Client& client, const std::string& bucket, const std::string& key) -> std::expected<Aws::S3::Model::GetObjectResult, std::string>
+	{
+		Aws::S3::Model::GetObjectRequest request;
+		request.SetBucket(bucket.c_str());
+		request.SetKey(key.c_str());
+		try
+		{
+			auto outcome = client.GetObject(request);
+			if (!outcome.IsSuccess())
+			{
+				return std::unexpected(std::string(outcome.GetError().GetMessage().c_str()));
+			}
+			return outcome.GetResultWithOwnership();
+		}
+		catch (const std::exception& exception)
+		{
+			return std::unexpected(std::string(exception.what()));
+		}
 	}
 
 	// 계약 C-1은 task_name·enqueued_at을 "항상 존재"로 규정하지만 두 필드의 출처는
@@ -137,6 +161,7 @@ TaskForgeWorker::TaskForgeWorker(std::shared_ptr<Configurations> configurations)
 	, thread_pool_(nullptr)
 	, redis_client_(nullptr)
 	, s3_client_(nullptr)
+	, s3_download_client_(nullptr)
 	, sqs_consumer_(nullptr)
 	, sqs_publisher_(nullptr)
 	, task_executor_(nullptr)
@@ -215,6 +240,7 @@ auto TaskForgeWorker::stop(void) -> void
 	}
 
 	sqs_publisher_.reset();
+	s3_download_client_.reset();
 	s3_client_.reset();
 
 	if (thread_pool_ != nullptr)
@@ -325,16 +351,19 @@ auto TaskForgeWorker::connect_aws_service(void) -> std::expected<void, std::stri
 {
 	auto config = make_client_config();
 	bool use_virtual_addressing = configurations_->aws_endpoint().empty();
+	Aws::S3::S3ClientConfiguration download_config(config, Aws::Client::AWSAuthV4Signer::PayloadSigningPolicy::Never, use_virtual_addressing);
 
 	if (!configurations_->aws_access_key().empty())
 	{
-		s3_client_ = std::make_unique<AWSService::AWSS3Client>(Aws::String(configurations_->aws_access_key().c_str()),
-															   Aws::String(configurations_->aws_secret_key().c_str()), config, use_virtual_addressing);
+		Aws::Auth::AWSCredentials credentials(configurations_->aws_access_key().c_str(), configurations_->aws_secret_key().c_str());
+		s3_client_ = std::make_unique<AWSService::AWSS3Client>(credentials.GetAWSAccessKeyId(), credentials.GetAWSSecretKey(), config, use_virtual_addressing);
+		s3_download_client_ = std::make_unique<Aws::S3::S3Client>(credentials, nullptr, download_config);
 		sqs_publisher_ = std::make_unique<AWSService::AWSSQSPublisher>(configurations_->aws_access_key(), configurations_->aws_secret_key(), config);
 	}
 	else
 	{
 		s3_client_ = std::make_unique<AWSService::AWSS3Client>(config, use_virtual_addressing);
+		s3_download_client_ = std::make_unique<Aws::S3::S3Client>(download_config);
 		sqs_publisher_ = std::make_unique<AWSService::AWSSQSPublisher>(config);
 	}
 
@@ -573,11 +602,20 @@ auto TaskForgeWorker::download_inputs(const boost::json::object& message, const 
 		bool succeeded = false;
 		for (auto attempt = 1; attempt <= s3_download_attempts; attempt++)
 		{
-			auto downloaded = s3_client_->download_file(Aws::String(bucket.c_str()), Aws::String(object_key.c_str()), Aws::String(local_path.string().c_str()));
+			auto downloaded = fetch_input(*s3_download_client_, bucket, object_key);
 			if (downloaded)
 			{
-				// CppToolkit은 GetObject가 성공하면 로컬 파일 생성 실패도 성공으로 반환합니다.
-				if (!std::filesystem::is_regular_file(local_path, error))
+				auto& body = downloaded->GetBody();
+				auto length = downloaded->GetContentLength();
+				std::ofstream output(local_path, std::ios::binary);
+				// 빈 객체도 유효합니다. 빈 streambuf를 그대로 삽입하면 failbit가 설정됩니다.
+				if (body.peek() != std::char_traits<char>::eof())
+				{
+					output << body.rdbuf();
+				}
+				output.close();
+				auto saved = std::filesystem::file_size(local_path, error);
+				if (!output || body.bad() || error || length < 0 || saved != static_cast<std::uintmax_t>(length))
 				{
 					return std::unexpected(std::format("cannot save input [{}]", object_key));
 				}

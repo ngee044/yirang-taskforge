@@ -103,7 +103,7 @@ def main() -> None:
             "write_file_log": 0,
             "write_console_log": 4,
             "write_interval": 10,
-            "dlq_path": "/tmp/taskforge-recovery-dlq",
+            "dlq_path": "/app/dlq",
         }
         config_path = path / "task_forge_worker_configurations.json"
         config_path.write_text(json.dumps(configuration), encoding="utf-8")
@@ -133,6 +133,8 @@ def main() -> None:
                 worker_name,
                 "--network",
                 network,
+                "--tmpfs",
+                "/tmp:rw,size=1m,mode=1777",
                 "-v",
                 f"{path}:/app/config:ro",
                 "taskforge-worker:latest",
@@ -225,28 +227,41 @@ def main() -> None:
             docker("exec", worker_name, "test", "!", "-e", dlq_entry)
             print("PASS: schema failures preserve terminal jobs and catalog; new failures clear the DLQ")
 
-            # S3에서는 유효하지만 워커 파일시스템에는 만들 수 없는 이름입니다.
-            file_job = str(uuid.uuid4())
-            key = f"jobs/{file_job}/inputs/" + "x" * 256
-            target = ("--bucket", "taskforge-jobs", "--key", key)
-            docker("exec", localstack, "awslocal", "s3api", "put-object", *target)
-            try:
-                send(
-                    file_job,
-                    "success",
-                    download_s3=[{"bucket": "taskforge-jobs", "key": key, "method": "GET"}],
-                    dlq_try_count=3,
-                )
-                wait_for(lambda: document(file_job).get("status") in ("done", "failed"), "local input status")
-                wait_for(lambda: queue_size() == 0, "local input failure ACK")
-                result = document(file_job)
-                assert result["status"] == "failed" and result["retry_count"] == 4, result
-                assert "cannot save input" in str(result["failure_reason"])
-                assert "result_download_url" not in result
-                docker("exec", worker_name, "test", "!", "-e", f"{configuration['dlq_path']}/{file_job}.json")
-                print("PASS: missing local input prevents execution and preserves the retry limit")
-            finally:
-                docker("exec", localstack, "awslocal", "s3api", "delete-object", *target)
+            # 격리 워커의 /tmp만 1 MiB로 제한해 생성 실패와 쓰기 도중 공간 부족을 구분합니다.
+            for name, size, expected in (
+                ("empty.txt", 0, "done"),
+                ("x" * 256, 0, "failed"),
+                ("too-large.bin", 2 * 1024 * 1024, "failed"),
+            ):
+                file_job = str(uuid.uuid4())
+                key = f"jobs/{file_job}/inputs/{name}"
+                uri = f"s3://taskforge-jobs/{key}"
+                try:
+                    subprocess.run(
+                        ["docker", "exec", "-i", localstack, "awslocal", "s3", "cp", "-", uri],
+                        input=bytes(size),
+                        timeout=40,
+                        check=True,
+                    )
+                    send(
+                        file_job,
+                        "success",
+                        download_s3=[{"bucket": "taskforge-jobs", "key": key, "method": "GET"}],
+                        dlq_try_count=3,
+                    )
+                    wait_for(
+                        lambda job=file_job: document(job).get("status") in ("done", "failed"), "local input status"
+                    )
+                    wait_for(lambda: queue_size() == 0, "local input ACK")
+                    result = document(file_job)
+                    assert result["status"] == expected, result
+                    if expected == "failed":
+                        assert result["retry_count"] == 4 and "cannot save input" in str(result["failure_reason"])
+                        assert "result_download_url" not in result
+                    docker("exec", worker_name, "test", "!", "-e", f"{configuration['dlq_path']}/{file_job}.json")
+                finally:
+                    docker("exec", localstack, "awslocal", "s3", "rm", uri)
+            print("PASS: empty input succeeds; missing or partial local files prevent execution")
 
             docker("stop", "-t", "30", worker_name)
             exit_code = json.loads(docker("inspect", worker_name))[0]["State"]["ExitCode"]
