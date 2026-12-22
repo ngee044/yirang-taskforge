@@ -425,43 +425,20 @@ auto TaskForgeWorker::handle_message(const std::string& message_body) -> std::ex
 		return {};
 	}
 
-	auto message = parsed_value.as_object();
-
+	const auto& message = parsed_value.as_object();
 	auto validated = MessageValidation::validate_request(message);
 	if (!validated)
 	{
-		Logger::handle().write(LogTypes::Error, std::format("invalid message (dropped): {}", validated.error()));
-
-		// 형식이 유효한 job_id에만 failed를 기록한다. 미검증 값을 Redis 키로 쓰면
-		// 조회 불가능한 쓰레기 키가 남고 경로 문자가 하위 계층으로 전파된다
-		if (message.contains("job_id") && message.at("job_id").is_string())
+		const auto* id = message.if_contains("job_id");
+		if (id == nullptr || !id->is_string() || !MessageValidation::is_valid_job_id(id->as_string()))
 		{
-			const auto& job_id = message.at("job_id").as_string();
-			if (MessageValidation::is_valid_job_id(std::string_view(job_id.data(), job_id.size())))
-			{
-				boost::json::object updates = contract_fields(message);
-				updates["failure_reason"] = validated.error();
-				return set_job_status(job_id.c_str(), "failed", updates);
-			}
+			Logger::handle().write(LogTypes::Error, std::format("invalid message (dropped): {}", validated.error()));
+			return {};
 		}
-
-		return {};
 	}
 
-	// 상태 조회·저장 실패는 ACK를 보류해 SQS 재수신으로 복구한다.
-	return process_job(message, message_body);
-}
-
-auto TaskForgeWorker::process_job(const boost::json::object& message, const std::string& message_body) -> std::expected<void, std::string>
-{
+	// 스키마 오류로 failed를 기록하기 전에도 이미 종결된 작업을 보호합니다.
 	std::string job_id = message.at("job_id").as_string().c_str();
-	auto task = message.at("task").as_object();
-	std::string task_name = task.at("name").as_string().c_str();
-
-	auto chrono_begin = Logger::handle().chrono_start();
-
-	// SQS는 at-least-once이므로 이미 종결된 작업의 메시지가 재배달될 수 있다.
-	// 가드가 없으면 done → running → done으로 상태가 역행하고 태스크가 재실행된다 (FR-WRK-10, NFR-REL-01)
 	auto terminal = is_terminal_status(job_id);
 	if (!terminal)
 	{
@@ -473,6 +450,19 @@ auto TaskForgeWorker::process_job(const boost::json::object& message, const std:
 
 		return {};
 	}
+	if (!validated)
+	{
+		return fail_without_retry(job_id, message, validated.error());
+	}
+
+	return process_job(job_id, message, message_body);
+}
+
+auto TaskForgeWorker::process_job(const std::string& job_id, const boost::json::object& message, const std::string& message_body) -> std::expected<void, std::string>
+{
+	const auto& task = message.at("task").as_object();
+	std::string task_name = task.at("name").as_string().c_str();
+	auto chrono_begin = Logger::handle().chrono_start();
 
 	auto definition = task_executor_->find_task(task_name);
 	if (definition == std::nullopt)

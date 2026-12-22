@@ -42,7 +42,7 @@ private:
 	auto start_dlq_backlog_monitor(void) -> std::expected<void, std::string>;
 
 	auto handle_message(const std::string& message_body) -> std::expected<void, std::string>;
-	auto process_job(const boost::json::object& message, const std::string& message_body) -> std::expected<void, std::string>;
+	auto process_job(const std::string& job_id, const boost::json::object& message, const std::string& message_body) -> std::expected<void, std::string>;
 	auto download_inputs(const boost::json::object& message, const std::filesystem::path& inputs_dir) -> std::expected<void, std::string>;
 	auto upload_outputs(const std::string& output_prefix, const std::filesystem::path& outputs_dir) -> std::expected<boost::json::array, std::string>;
 	auto handle_processing_failure(const std::string& job_id, const std::string& message_body, const std::string& reason) -> std::expected<void, std::string>;

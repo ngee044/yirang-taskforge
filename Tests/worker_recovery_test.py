@@ -62,15 +62,16 @@ def main() -> None:
         attributes = response["Attributes"]
         return int(attributes["ApproximateNumberOfMessages"]) + int(attributes["ApproximateNumberOfMessagesNotVisible"])
 
-    def send(job_id: str, task_name: str) -> None:
-        message = {
+    def send(job_id: str, task_name: str | None) -> None:
+        message: dict[str, object] = {
             "job_id": job_id,
             "mode": "execute",
-            "task": {"name": task_name, "arguments": []},
             "download_s3": [],
             "output_prefix": f"jobs/{job_id}/outputs/",
             "enqueued_at": "2026-11-07T00:00:00Z",
         }
+        if task_name is not None:
+            message["task"] = {"name": task_name, "arguments": []}
         sqs(
             "send-message",
             "--queue-url",
@@ -181,6 +182,29 @@ def main() -> None:
             wait_for(lambda: queue_size() == 0, "terminal redelivery ACK")
             assert document(success_job) == saved, "terminal redelivery changed the status"
             print("PASS: missing status is created; terminal redelivery preserves it")
+
+            failed = document(write_job)
+            catalog = redis("GET", "task_catalog")
+            assert catalog and redis("TTL", "task_catalog") == "-1"
+            send(success_job, None)
+            send(write_job, None)
+            send("task_catalog", "unregistered")
+            send("task_catalog", None)
+
+            # 같은 FIFO 그룹의 마지막 메시지까지 처리된 후 앞선 재수신의 영향을 검사합니다.
+            invalid_job = str(uuid.uuid4())
+            dlq_entry = f"{configuration['dlq_path']}/{invalid_job}.json"
+            docker("exec", worker_name, "touch", dlq_entry)
+            send(invalid_job, None)
+            wait_for(lambda: document(invalid_job).get("status") == "failed", "missing task")
+            wait_for(lambda: queue_size() == 0, "invalid message ACK")
+            invalid = document(invalid_job)
+            assert "task_name" not in invalid and invalid["enqueued_at"] == "2026-11-07T00:00:00Z"
+            assert "task is required" in str(invalid["failure_reason"]) and "retry_count" not in invalid
+            assert document(success_job) == saved and document(write_job) == failed, "terminal job overwritten"
+            assert redis("GET", "task_catalog") == catalog and redis("TTL", "task_catalog") == "-1"
+            docker("exec", worker_name, "test", "!", "-e", dlq_entry)
+            print("PASS: schema failures preserve terminal jobs and catalog; new failures clear the DLQ")
 
             docker("stop", "-t", "30", worker_name)
             exit_code = json.loads(docker("inspect", worker_name))[0]["State"]["ExitCode"]

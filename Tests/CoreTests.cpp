@@ -54,13 +54,19 @@ namespace
 				  R"({"job_id":"test-job","mode":"execute","task":{"name":"wordcount","arguments":[],"timeout_sec":30},"download_s3":[],"output_prefix":"jobs/test-job/outputs/"})")
 				  .as_object();
 		require(MessageValidation::validate_request(message).has_value(), "valid request rejected");
-		for (const auto& job_id : { std::string("../escape"), std::string("a/b"), std::string(""), std::string(65, 'a') })
+		for (const auto& job_id : { std::string("../escape"), std::string("a/b"), std::string(""), std::string(65, 'a'), std::string("task_catalog") })
 		{
 			auto invalid = message;
 			invalid["job_id"] = job_id;
 			require(!MessageValidation::validate_request(invalid), "unsafe job_id accepted");
 		}
 		auto invalid = message;
+		invalid["task"].as_object()["name"] = boost::json::parse(R"("wordcount\u0000other")");
+		require(!MessageValidation::validate_request(invalid), "truncated task name accepted");
+		invalid = message;
+		invalid["task"].as_object()["arguments"] = boost::json::parse(R"(["before\u0000after"])");
+		require(!MessageValidation::validate_request(invalid), "truncated argument accepted");
+		invalid = message;
 		invalid["task"].as_object()["arguments"] = boost::json::array{ 1 };
 		require(!MessageValidation::validate_request(invalid), "non-string argument accepted");
 		invalid = message;

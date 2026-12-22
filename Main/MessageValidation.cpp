@@ -10,7 +10,8 @@ namespace
 
 auto MessageValidation::is_valid_job_id(std::string_view job_id) -> bool
 {
-	if (job_id.empty() || job_id.size() > job_id_max_length)
+	// 작업 상태와 무기한 카탈로그는 같은 Redis 키 공간을 사용합니다.
+	if (job_id.empty() || job_id.size() > job_id_max_length || job_id == "task_catalog")
 	{
 		return false;
 	}
@@ -33,7 +34,7 @@ auto MessageValidation::validate_request(const boost::json::object& message) -> 
 	const auto& job_id = message.at("job_id").as_string();
 	if (!is_valid_job_id(std::string_view(job_id.data(), job_id.size())))
 	{
-		return std::unexpected(std::format("job_id must match [A-Za-z0-9_-]{{1,{}}}", job_id_max_length));
+		return std::unexpected(std::format("job_id must match [A-Za-z0-9_-]{{1,{}}} and not be task_catalog", job_id_max_length));
 	}
 
 	if (!message.contains("mode") || !message.at("mode").is_string())
@@ -51,10 +52,14 @@ auto MessageValidation::validate_request(const boost::json::object& message) -> 
 		return std::unexpected("task is required and must be an object");
 	}
 
-	auto task = message.at("task").as_object();
+	const auto& task = message.at("task").as_object();
 	if (!task.contains("name") || !task.at("name").is_string() || task.at("name").as_string().empty())
 	{
 		return std::unexpected("task.name is required and must be a non-empty string");
+	}
+	if (task.at("name").as_string().find('\0') != boost::json::string::npos)
+	{
+		return std::unexpected("task.name must not contain NUL");
 	}
 
 	if (task.contains("arguments"))
@@ -66,9 +71,9 @@ auto MessageValidation::validate_request(const boost::json::object& message) -> 
 
 		for (const auto& argument : task.at("arguments").as_array())
 		{
-			if (!argument.is_string())
+			if (!argument.is_string() || argument.as_string().find('\0') != boost::json::string::npos)
 			{
-				return std::unexpected("task.arguments must contain only strings");
+				return std::unexpected("task.arguments must contain only strings without NUL");
 			}
 		}
 	}
