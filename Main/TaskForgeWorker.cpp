@@ -485,11 +485,7 @@ auto TaskForgeWorker::process_job(const std::string& job_id, const boost::json::
 		}
 	}
 
-	int timeout_sec = 0;
-	if (task.contains("timeout_sec"))
-	{
-		timeout_sec = (int)task.at("timeout_sec").as_int64();
-	}
+	auto timeout_sec = task.contains("timeout_sec") ? task.at("timeout_sec").as_int64() : 0;
 
 	auto executed = task_executor_->execute(definition.value(), arguments, temp_dir.inputs(), temp_dir.outputs(), temp_dir.stdout_log(), timeout_sec);
 	if (!executed)

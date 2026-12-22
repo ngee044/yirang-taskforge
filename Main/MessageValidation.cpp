@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <filesystem>
 #include <format>
+#include <limits>
 #include <unordered_set>
 
 namespace
@@ -84,6 +85,12 @@ auto MessageValidation::validate_request(const boost::json::object& message) -> 
 	if (task.contains("timeout_sec") && !task.at("timeout_sec").is_int64())
 	{
 		return std::unexpected("task.timeout_sec must be an integer");
+	}
+
+	const auto* retries = message.if_contains("dlq_try_count");
+	if (retries != nullptr && (!retries->is_int64() || retries->as_int64() < 0 || retries->as_int64() >= std::numeric_limits<int>::max()))
+	{
+		return std::unexpected("dlq_try_count must be a non-negative integer with room for another attempt");
 	}
 
 	if (!message.contains("download_s3") || !message.at("download_s3").is_array())

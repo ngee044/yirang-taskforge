@@ -71,7 +71,7 @@ auto TaskExecutor::execute(const TaskDefinition& task,
 						   const std::filesystem::path& inputs_dir,
 						   const std::filesystem::path& outputs_dir,
 						   const std::filesystem::path& stdout_path,
-						   int timeout_sec) -> std::expected<TaskExecutionResult, std::string>
+						   int64_t timeout_sec) -> std::expected<TaskExecutionResult, std::string>
 {
 	auto executable_path = resolve_executable(task.executable);
 
@@ -81,12 +81,7 @@ auto TaskExecutor::execute(const TaskDefinition& task,
 		return std::unexpected(std::format("task executable not found: {}", executable_path.string()));
 	}
 
-	int effective_timeout = (timeout_sec > 0) ? timeout_sec : default_timeout_sec_;
-	if (effective_timeout > default_timeout_sec_)
-	{
-		// 요청이 지정한 타임아웃은 워커 설정값을 상한으로 제한합니다
-		effective_timeout = default_timeout_sec_;
-	}
+	auto effective_timeout = timeout_sec > 0 && timeout_sec < default_timeout_sec_ ? timeout_sec : default_timeout_sec_;
 
 	std::FILE* stdout_file = std::fopen(stdout_path.string().c_str(), "w");
 	if (stdout_file == nullptr)

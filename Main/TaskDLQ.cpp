@@ -5,8 +5,10 @@
 #include <boost/json.hpp>
 
 #include <algorithm>
+#include <cstdint>
 #include <format>
 #include <fstream>
+#include <limits>
 #include <sstream>
 
 using namespace Utilities;
@@ -26,31 +28,36 @@ auto TaskDLQ::record_failure(const std::string& job_id, const std::string& reque
 {
 	auto path = entry_path(job_id);
 
-	int try_count = inbound_try_count > 0 ? inbound_try_count : 0;
-	if (std::filesystem::exists(path))
+	int64_t previous_count = std::max(0, inbound_try_count);
+	if (std::ifstream existing(path); existing.is_open())
 	{
-		std::ifstream existing(path);
-		if (existing.is_open())
-		{
-			std::stringstream buffer;
-			buffer << existing.rdbuf();
+		std::stringstream buffer;
+		buffer << existing.rdbuf();
 
-			try
+		try
+		{
+			auto parsed = boost::json::parse(buffer.str());
+			const auto* cached = parsed.is_object() ? parsed.as_object().if_contains("try_count") : nullptr;
+			if (cached != nullptr && cached->is_int64())
 			{
-				auto parsed = boost::json::parse(buffer.str());
-				if (parsed.is_object() && parsed.as_object().contains("try_count") && parsed.as_object().at("try_count").is_int64())
-				{
-					try_count = std::max(try_count, (int)parsed.as_object().at("try_count").as_int64());
-				}
+				previous_count = std::max(previous_count, cached->as_int64());
 			}
-			catch (const std::exception&)
+			else if (cached != nullptr && cached->is_uint64())
 			{
-				// 손상된 DLQ 항목은 0회로 간주하고 덮어씁니다
+				return std::unexpected("dlq retry count is out of range");
 			}
+		}
+		catch (const std::exception&)
+		{
+			// 손상된 캐시는 무시하고 메시지에 남은 횟수를 사용합니다.
 		}
 	}
 
-	try_count += 1;
+	if (previous_count >= std::numeric_limits<int>::max())
+	{
+		return std::unexpected("dlq retry count is out of range");
+	}
+	auto try_count = static_cast<int>(previous_count) + 1;
 
 	boost::json::object entry;
 	entry["job_id"] = job_id;
@@ -59,12 +66,12 @@ auto TaskDLQ::record_failure(const std::string& job_id, const std::string& reque
 	entry["request_message"] = request_message;
 
 	std::ofstream output(path, std::ios::out | std::ios::trunc);
-	if (!output.is_open())
+	output << boost::json::serialize(entry);
+	output.close();
+	if (!output)
 	{
 		return std::unexpected(std::format("cannot write dlq entry: {}", path.string()));
 	}
-
-	output << boost::json::serialize(entry);
 
 	return try_count;
 }

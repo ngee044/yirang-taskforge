@@ -8,11 +8,13 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <thread>
 
 #include <pthread.h>
+#include <sys/resource.h>
 
 namespace
 {
@@ -72,6 +74,12 @@ namespace
 		invalid = message;
 		invalid["task"].as_object()["timeout_sec"] = nullptr;
 		require(!MessageValidation::validate_request(invalid), "null queue timeout accepted");
+		for (const auto& count : { "-1", "1.5", "null", "2147483647", "4294967296" })
+		{
+			invalid = message;
+			invalid["dlq_try_count"] = boost::json::parse(count);
+			require(!MessageValidation::validate_request(invalid), "invalid retry count accepted");
+		}
 		invalid = message;
 		invalid["download_s3"] = boost::json::array{ boost::json::object{ { "key", "file" }, { "method", "GET" } } };
 		require(!MessageValidation::validate_request(invalid), "download without bucket accepted");
@@ -109,6 +117,23 @@ namespace
 		std::ofstream(directory.path() / "not-a-directory") << "file";
 		TaskDLQ unavailable((directory.path() / "not-a-directory").string(), 3);
 		require(!unavailable.record_failure("job", "{}", "failure", 0), "unwritable DLQ reported success");
+		require(!dlq.record_failure("overflow", "{}", "failure", std::numeric_limits<int>::max()), "inbound count overflowed");
+		std::ofstream(directory.path() / "job.json") << R"({"try_count":4294967296})";
+		require(!dlq.record_failure("job", "{}", "failure", 0), "cached count overflowed");
+
+		// 이 CTest 프로세스에서만 파일을 열 수 있지만 한 바이트도 기록할 수 없게 합니다.
+		rlimit original{};
+		require(::getrlimit(RLIMIT_FSIZE, &original) == 0, "cannot read file size limit");
+		auto limit = original;
+		limit.rlim_cur = 0;
+		auto previous = std::signal(SIGXFSZ, SIG_IGN);
+		require(previous != SIG_ERR, "cannot ignore SIGXFSZ");
+		require(::setrlimit(RLIMIT_FSIZE, &limit) == 0, "cannot limit file size");
+		auto failed = dlq.record_failure("full", "{}", "failure", 0);
+		require(::setrlimit(RLIMIT_FSIZE, &original) == 0, "cannot restore file size limit");
+		require(std::signal(SIGXFSZ, previous) != SIG_ERR, "cannot restore SIGXFSZ");
+		require(!failed, "failed DLQ write reported success");
+		require(std::filesystem::exists(directory.path() / "full.json"), "DLQ file was never opened");
 	}
 
 	auto test_executor(void) -> void
@@ -123,6 +148,7 @@ namespace
 								 "case \"$3\" in\n"
 								 "ok) cat \"$1/payload.txt\" ;;\n"
 								 "fail) exit 7 ;;\n"
+								 "long) sleep 4 ;;\n"
 								 "signal) kill -TERM $$; echo signal-was-blocked ;;\n"
 								 "timeout) (sleep 2; echo survived > \"$2/descendant.txt\") & wait ;;\n"
 								 "esac\n";
@@ -157,6 +183,10 @@ namespace
 		require(std::chrono::steady_clock::now() - started < std::chrono::seconds(3), "timeout did not bound task execution");
 		std::this_thread::sleep_for(std::chrono::seconds(2));
 		require(!std::filesystem::exists(outputs / "descendant.txt"), "descendant survived timeout");
+
+		TaskExecutor capped({ definition }, directory.path().string(), 2);
+		auto large = capped.execute(definition, { "long" }, inputs, outputs, directory.path() / "stdout", 4294967297LL);
+		require(!large && large.error().find("timed out after 2 seconds") != std::string::npos, "timeout narrowed before applying the cap");
 	}
 }
 

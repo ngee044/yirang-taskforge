@@ -230,17 +230,19 @@ auto Configurations::load(void) -> void
 				continue;
 			}
 
-			auto entry_object = entry.as_object();
-			if (!entry_object.contains("name") || !entry_object.at("name").is_string() || !entry_object.contains("executable")
-				|| !entry_object.at("executable").is_string())
+			const auto& entry_object = entry.as_object();
+			const auto* name = entry_object.if_contains("name");
+			const auto* executable = entry_object.if_contains("executable");
+			if (name == nullptr || !name->is_string() || name->as_string().empty() || name->as_string().find('\0') != boost::json::string::npos || executable == nullptr
+				|| !executable->is_string() || executable->as_string().empty() || executable->as_string().find('\0') != boost::json::string::npos)
 			{
-				Logger::handle().write(LogTypes::Warning, "task_whitelist entry without name/executable is ignored");
+				Logger::handle().write(LogTypes::Warning, "task_whitelist entry with invalid name/executable is ignored");
 				continue;
 			}
 
 			TaskDefinition definition;
-			definition.name = entry_object.at("name").as_string().c_str();
-			definition.executable = entry_object.at("executable").as_string().c_str();
+			definition.name = name->as_string().c_str();
+			definition.executable = executable->as_string().c_str();
 			if (entry_object.contains("description") && entry_object.at("description").is_string())
 			{
 				definition.description = entry_object.at("description").as_string().c_str();

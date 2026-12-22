@@ -2,6 +2,7 @@
 
 #include "Configurations.h"
 
+#include <cstdint>
 #include <expected>
 #include <filesystem>
 #include <optional>
@@ -29,7 +30,7 @@ public:
 				 const std::filesystem::path& inputs_dir,
 				 const std::filesystem::path& outputs_dir,
 				 const std::filesystem::path& stdout_path,
-				 int timeout_sec) -> std::expected<TaskExecutionResult, std::string>;
+				 int64_t timeout_sec) -> std::expected<TaskExecutionResult, std::string>;
 
 private:
 	auto resolve_executable(const std::string& executable) const -> std::filesystem::path;
