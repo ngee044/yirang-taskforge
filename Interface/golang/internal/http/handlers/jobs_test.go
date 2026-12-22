@@ -1,9 +1,16 @@
 package handlers
 
 import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 
+	"github.com/gin-gonic/gin"
 	"github.com/gin-gonic/gin/binding"
+
+	"github.com/ngee044/yirang-taskforge/Interface/golang/internal/response"
 )
 
 func TestCreateJobDTOTimeoutSec(t *testing.T) {
@@ -35,6 +42,31 @@ func TestCreateJobDTOTimeoutSec(t *testing.T) {
 			}
 			if (dto.TimeoutSec == nil) != (tc.want == nil) || (tc.want != nil && *dto.TimeoutSec != *tc.want) {
 				t.Fatalf("TimeoutSec = %v, want %v", dto.TimeoutSec, tc.want)
+			}
+		})
+	}
+}
+
+func TestCreateRejectsInvalidFields(t *testing.T) {
+	router := gin.New()
+	router.POST("/jobs", NewJobsHandler(nil).Create)
+	for _, tc := range []struct{ field, body string }{
+		{"task_name", `{"task_name":"wordcount\u0000other"}`},
+		{"arguments", `{"task_name":"wordcount","arguments":null}`},
+		{"input_files", `{"task_name":"wordcount","input_files":null}`},
+	} {
+		t.Run(tc.field, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, "/jobs", strings.NewReader(tc.body))
+			req.Header.Set("Content-Type", "application/json")
+			router.ServeHTTP(recorder, req)
+			var body response.Envelope
+			if err := json.Unmarshal(recorder.Body.Bytes(), &body); err != nil {
+				t.Fatal(err)
+			}
+			if recorder.Code != http.StatusBadRequest || body.Error == nil ||
+				body.Error.Code != "invalid_request" || !strings.Contains(body.Error.Message, tc.field) {
+				t.Fatalf("unexpected rejection: %d %s", recorder.Code, recorder.Body)
 			}
 		})
 	}

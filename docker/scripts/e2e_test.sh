@@ -174,7 +174,7 @@ test_unregistered_task() {
     local port=8080
     log "=== failure case (unregistered task) ==="
 
-    local response created http_code job_id final status
+    local response created http_code job_id final status rejected
     response="$(curl -s -w '\n%{http_code}' -X POST "http://${HOST}:${port}/api/v1/jobs" \
         -H 'Content-Type: application/json' \
         -d '{"task_name":"no-such-task"}')"
@@ -189,7 +189,8 @@ test_unregistered_task() {
     job_id="$(json_get "${created}" "j['data']['job_id']")"
     final="$(poll_status "${port}" "${job_id}")"
     status="$(json_get "${final}" "j['data']['status']")"
-    if [ "${status}" = "failed" ] && [ "$(json_get "$final" "'retry_count' not in j['data'] and 'whitelist' in j['data']['failure_reason']")" = True ]; then
+    rejected="$(json_get "$final" "'retry_count' not in j['data'] and 'whitelist' in j['data'].get('failure_reason', '')")"
+    if [ "${status}" = "failed" ] && [ "$rejected" = True ]; then
         pass "unregistered task failed without retry"
     else
         fail "unregistered task expected failed, got ${status}: ${final}"

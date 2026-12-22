@@ -9,6 +9,7 @@
 #include <aws/core/http/Scheme.h>
 
 #include <chrono>
+#include <cstdlib>
 #include <ctime>
 #include <format>
 #include <random>
@@ -87,22 +88,42 @@ namespace
 		return buffer;
 	}
 
-	// 작업별 임시 디렉토리를 만들고 스코프 종료 시 재귀 삭제하는 가드
+	// 같은 작업의 이전 시도가 남긴 파일을 재사용하거나 다른 시도의 파일을 삭제하지 않습니다.
 	struct TempDirGuard
 	{
 		std::filesystem::path root;
 
-		TempDirGuard(const std::string& job_id) : root(std::filesystem::temp_directory_path() / "taskforge" / job_id)
+		auto prepare(const std::string& job_id) -> std::expected<void, std::string>
 		{
-			std::error_code error_code;
-			std::filesystem::create_directories(root / "inputs", error_code);
-			std::filesystem::create_directories(root / "outputs", error_code);
+			std::error_code error;
+			auto base = std::filesystem::temp_directory_path(error);
+			if (error)
+			{
+				return std::unexpected(std::format("cannot locate temporary directory: {}", error.message()));
+			}
+
+			auto pattern = (base / std::format("taskforge-{}-XXXXXX", job_id)).string();
+			auto directory = ::mkdtemp(pattern.data());
+			if (directory == nullptr)
+			{
+				return std::unexpected("cannot create temporary job directory");
+			}
+
+			root = directory;
+			if (!std::filesystem::create_directory(inputs(), error) || !std::filesystem::create_directory(outputs(), error))
+			{
+				return std::unexpected(std::format("cannot create job directories: {}", error.message()));
+			}
+			return {};
 		}
 
 		~TempDirGuard(void)
 		{
-			std::error_code error_code;
-			std::filesystem::remove_all(root, error_code);
+			if (!root.empty())
+			{
+				std::error_code error;
+				std::filesystem::remove_all(root, error);
+			}
 		}
 
 		auto inputs(void) const -> std::filesystem::path { return root / "inputs"; }
@@ -273,7 +294,7 @@ auto TaskForgeWorker::upload_task_catalog(void) -> std::expected<void, std::stri
 	document["tasks"] = catalog;
 	document["updated_at"] = current_utc_timestamp();
 
-	auto uploaded = redis_client_->set("task_catalog", boost::json::serialize(document));
+	auto uploaded = redis_client_->set(MessageValidation::task_catalog_key, boost::json::serialize(document));
 	if (!uploaded)
 	{
 		return std::unexpected(uploaded.error());
@@ -468,7 +489,12 @@ auto TaskForgeWorker::process_job(const std::string& job_id, const boost::json::
 		return std::unexpected(running_saved.error());
 	}
 
-	TempDirGuard temp_dir(job_id);
+	TempDirGuard temp_dir;
+	auto prepared = temp_dir.prepare(job_id);
+	if (!prepared)
+	{
+		return handle_processing_failure(job_id, message_body, prepared.error());
+	}
 
 	auto downloaded = download_inputs(message, temp_dir.inputs());
 	if (!downloaded)
@@ -536,6 +562,12 @@ auto TaskForgeWorker::download_inputs(const boost::json::object& message, const 
 		std::string object_key = entry_object.at("key").as_string().c_str();
 
 		auto local_path = inputs_dir / std::filesystem::path(object_key).filename();
+		// 이름의 바이트가 달라도 파일시스템에서는 같은 경로일 수 있습니다.
+		std::error_code error;
+		if (std::filesystem::exists(local_path, error) || error)
+		{
+			return std::unexpected(std::format("cannot save input [{}]: {}", object_key, error ? error.message() : "path already exists"));
+		}
 
 		std::string last_error = "";
 		bool succeeded = false;
@@ -545,7 +577,6 @@ auto TaskForgeWorker::download_inputs(const boost::json::object& message, const 
 			if (downloaded)
 			{
 				// CppToolkit은 GetObject가 성공하면 로컬 파일 생성 실패도 성공으로 반환합니다.
-				std::error_code error;
 				if (!std::filesystem::is_regular_file(local_path, error))
 				{
 					return std::unexpected(std::format("cannot save input [{}]", object_key));

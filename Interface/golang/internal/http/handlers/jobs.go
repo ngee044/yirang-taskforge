@@ -47,8 +47,16 @@ func (h *JobsHandler) Create(c *gin.Context) {
 		return
 	}
 
-	if dto.Arguments == nil || dto.InputFiles == nil || strings.ContainsRune(dto.TaskName, '\x00') {
-		response.Error(c, http.StatusBadRequest, "invalid_request", "request body is invalid")
+	if strings.ContainsRune(dto.TaskName, '\x00') {
+		response.Error(c, http.StatusBadRequest, "invalid_request", "task_name must not contain NUL")
+		return
+	}
+	if dto.Arguments == nil {
+		response.Error(c, http.StatusBadRequest, "invalid_request", "arguments must be an array")
+		return
+	}
+	if dto.InputFiles == nil {
+		response.Error(c, http.StatusBadRequest, "invalid_request", "input_files must be an array")
 		return
 	}
 

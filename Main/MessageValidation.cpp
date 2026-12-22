@@ -19,7 +19,7 @@ namespace
 auto MessageValidation::is_valid_job_id(std::string_view job_id) -> bool
 {
 	// 작업 상태와 무기한 카탈로그는 같은 Redis 키 공간을 사용합니다.
-	if (job_id.empty() || job_id.size() > job_id_max_length || job_id == "task_catalog")
+	if (job_id.empty() || job_id.size() > job_id_max_length || job_id == task_catalog_key)
 	{
 		return false;
 	}
@@ -42,7 +42,7 @@ auto MessageValidation::validate_request(const boost::json::object& message) -> 
 	const auto& job_id = message.at("job_id").as_string();
 	if (!is_valid_job_id(std::string_view(job_id.data(), job_id.size())))
 	{
-		return std::unexpected(std::format("job_id must match [A-Za-z0-9_-]{{1,{}}} and not be task_catalog", job_id_max_length));
+		return std::unexpected(std::format("job_id must match [A-Za-z0-9_-]{{1,{}}} and not be {}", job_id_max_length, task_catalog_key));
 	}
 
 	if (!message.contains("mode") || !message.at("mode").is_string())

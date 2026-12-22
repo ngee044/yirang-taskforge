@@ -154,7 +154,7 @@ namespace
 								 "esac\n";
 		std::filesystem::permissions(script, std::filesystem::perms::owner_all);
 		TaskDefinition definition{ "test", script.string(), "test fixture" };
-		TaskExecutor executor({ definition }, directory.path().string(), 1);
+		TaskExecutor executor({ definition }, directory.path().string(), 5);
 		require(executor.find_task("test").has_value() && !executor.find_task("unknown"), "whitelist lookup failed");
 		std::string payload;
 		for (int index = 0; index < 700; ++index)
@@ -177,8 +177,9 @@ namespace
 		require(pthread_sigmask(SIG_SETMASK, &previous, nullptr) == 0, "cannot restore test signal mask");
 		require(signaled && signaled.value().exit_code != 0 && signaled.value().stdout_tail.empty(), "worker signal mask leaked into task");
 
+		TaskExecutor short_timeout({ definition }, directory.path().string(), 1);
 		auto started = std::chrono::steady_clock::now();
-		auto timed = executor.execute(definition, { "timeout" }, inputs, outputs, directory.path() / "stdout", 30);
+		auto timed = short_timeout.execute(definition, { "timeout" }, inputs, outputs, directory.path() / "stdout", 30);
 		require(!timed && timed.error().find("timed out after 1 seconds") != std::string::npos, "timeout was not capped");
 		require(std::chrono::steady_clock::now() - started < std::chrono::seconds(3), "timeout did not bound task execution");
 		std::this_thread::sleep_for(std::chrono::seconds(2));

@@ -170,10 +170,28 @@ def main() -> None:
             print("PASS: failed Redis read preserves message and value; nil recovery succeeds")
 
             success_job = str(uuid.uuid4())
-            send(success_job, "success")
-            wait_for(lambda: document(success_job).get("status") == "done", "successful task")
-            wait_for(lambda: queue_size() == 0, "successful task ACK")
-            saved = document(success_job)
+            # 이전 시도가 비정상 종료하면서 남긴 결과는 새 시도의 결과가 아닙니다.
+            stale_dir = f"/tmp/taskforge/{success_job}/outputs"
+            docker("exec", worker_name, "mkdir", "-p", stale_dir)
+            docker("exec", worker_name, "touch", f"{stale_dir}/stale.txt")
+            try:
+                send(success_job, "success")
+                wait_for(lambda: document(success_job).get("status") == "done", "successful task")
+                wait_for(lambda: queue_size() == 0, "successful task ACK")
+                saved = document(success_job)
+                assert saved["result_download_url"] == [], "previous attempt's output was uploaded"
+            finally:
+                docker(
+                    "exec",
+                    localstack,
+                    "awslocal",
+                    "s3api",
+                    "delete-object",
+                    "--bucket",
+                    "taskforge-jobs",
+                    "--key",
+                    f"jobs/{success_job}/outputs/stale.txt",
+                )
             assert saved["task_name"] == "success" and saved["enqueued_at"] == "2026-11-07T00:00:00Z"
             send(success_job, "success")
             wait_for(
@@ -219,6 +237,7 @@ def main() -> None:
                     download_s3=[{"bucket": "taskforge-jobs", "key": key, "method": "GET"}],
                     dlq_try_count=3,
                 )
+                wait_for(lambda: document(file_job).get("status") in ("done", "failed"), "local input status")
                 wait_for(lambda: queue_size() == 0, "local input failure ACK")
                 result = document(file_job)
                 assert result["status"] == "failed" and result["retry_count"] == 4, result
