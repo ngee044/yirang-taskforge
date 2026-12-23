@@ -93,7 +93,9 @@ def ready(lang: str) -> bool:
         conn.close()
 
 
-def post(lang: str, data: dict | bytes, expected: int = 202, key: str = "", chunked: bool = False) -> dict:
+def post(
+    lang: str, data: dict | bytes, expected: int = 202, key: str = "", chunked: bool = False, *, error_code: str = ""
+) -> dict:
     body = data if isinstance(data, bytes) else json.dumps(data).encode()
     headers = {"content-type": "application/json"}
     if key:
@@ -107,8 +109,13 @@ def post(lang: str, data: dict | bytes, expected: int = 202, key: str = "", chun
         assert envelope["success"] == (expected == 202)
         if expected != 202:
             code = envelope["error"]["code"]
-            if expected in (413, 409, 500):
-                assert code == {413: "request_too_large", 409: "idempotency_conflict", 500: "create_failed"}[expected]
+            expected_code = error_code or {
+                413: "request_too_large",
+                409: "idempotency_conflict",
+                500: "create_failed",
+            }.get(expected)
+            if expected_code:
+                assert code == expected_code, (lang, code, expected_code)
             return {}
         return envelope["data"]
     finally:
@@ -187,13 +194,30 @@ def boundaries(lang: str) -> None:
                 files_case(with_files(symbol * repeat + "x" * pad, task=task), size <= limit)
     for count in (31, 32, 33):
         files_case(with_files(*(str(i) for i in range(count))), count <= 32)
+    files_case(with_files("�.txt", task="x" * 127 + "\ufe0f"))
+    post(lang, b'{"task_name":"success","input_files":[{"filename":"\xff.txt"}]}', 400)
     for payload in (
+        {"task_name": "x" * 128 + "\ufe0f"},
         with_files("\ud800"),
         {"task_name": "success", "arguments": ["\udfff"]},
         {"task_name": "success", "input_files": [None]},
     ):
         post(lang, payload, invalid)
     post(lang, with_files("a"), invalid, "wrong-key")
+    key = str(uuid.uuid4())
+    db.set("taskforge:request:" + key, "")
+    error_code = "create_failed" if lang == "go" else "internal_error"
+    post(lang, {"task_name": "success"}, 500, key, error_code=error_code)
+    damaged = {
+        "task_name": "wordcount",
+        "arguments": [],
+        "filenames": ["a.txt"],
+        "timeout_sec": 0,
+        "result": {"job_id": "", "upload_urls": []},
+    }
+    db.set("taskforge:request:" + key, json.dumps(damaged))
+    post(lang, with_files("a.txt"), 500, key)
+    db.delete("taskforge:request:" + key)
     key = str(uuid.uuid4())
     data = json.dumps(with_files("valid")).encode()
     for chunked in (False, True):

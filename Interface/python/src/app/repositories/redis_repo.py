@@ -6,7 +6,7 @@ import asyncio
 
 import redis.asyncio as redis
 
-from app.services.job_service import Admission
+from app.core.admission import Admission
 
 # socket_timeout만으로는 유계가 보장되지 않는다. 연결은 수립되나 응답하지 않는 서버에서는
 # redis-py의 내부 재시도가 겹쳐 설정값의 수 배까지 지연되는 것이 실측되었으므로,
@@ -17,6 +17,7 @@ _OPERATION_TIMEOUT_SEC = 2.0
 _RESERVE = """
 if KEYS[4] then
     local prior = redis.call('GET', KEYS[4])
+    if prior == '' then return redis.error_reply('invalid stored response') end
     if prior then return prior end
 end
 if redis.call('EXISTS', KEYS[1]) == 1 then return redis.error_reply('job id collision') end

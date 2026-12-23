@@ -5,28 +5,17 @@ from __future__ import annotations
 import json
 import logging
 import uuid
-from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Protocol
 
 import anyio.to_thread
 
+from app.core.admission import Admission
 from app.core.errors import CatalogNotFoundError, EnqueueError, IdempotencyConflict, JobNotFoundError
 from app.schemas.jobs import CreateJobRequest, CreateJobResponse, UploadURL
 
 logger = logging.getLogger("taskforge")
 _PUBLICATION_WINDOW_SEC = 120
-
-
-@dataclass(frozen=True)
-class Admission:
-    job_id: str
-    status: str
-    pending: str
-    due_ms: int
-    ttl: int
-    request_key: str
-    replay: str
 
 
 class S3Presigner(Protocol):
@@ -79,7 +68,14 @@ class JobService:
             if previous != identity:
                 raise IdempotencyConflict("idempotency key already used for another request")
             try:
-                return CreateJobResponse.model_validate(response)
+                result = CreateJobResponse.model_validate(response)
+                job_uuid = uuid.UUID(result.job_id)
+                if job_uuid.version != 4 or str(job_uuid) != result.job_id:
+                    raise ValueError
+                for upload, file in zip(result.upload_urls, request.input_files, strict=True):
+                    if upload.filename != file.filename or upload.method != "PUT" or not upload.upload_url:
+                        raise ValueError
+                return result
             except ValueError:
                 raise EnqueueError("invalid stored response") from None
 

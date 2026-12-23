@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+
+	"github.com/ngee044/yirang-taskforge/Interface/golang/internal/domain"
 )
 
 // ErrNotFound is returned when a job or catalog document does not exist.
@@ -18,13 +20,6 @@ var ErrNotFound = errors.New("service: not found")
 
 // ErrConflict means that an idempotency key was reused for a different request.
 var ErrConflict = errors.New("idempotency key already used for another request")
-
-// Admission bundles the initial public status and private dispatch record.
-type Admission struct {
-	JobID, Status, Pending, RequestKey, Replay string
-	TTL                                        time.Duration
-	DueMillis                                  int64
-}
 
 type replayRecord struct {
 	TaskName   string          `json:"task_name"`
@@ -48,8 +43,8 @@ type QueueProducer interface {
 // StatusStore reads/writes job status documents.
 type StatusStore interface {
 	Get(ctx context.Context, key string) (value string, found bool, err error)
-	Reserve(ctx context.Context, job Admission) (prior string, err error)
-	Finish(ctx context.Context, job Admission, failure string) (bool, error)
+	Reserve(ctx context.Context, job domain.Admission) (prior string, err error)
+	Finish(ctx context.Context, job domain.Admission, failure string) (bool, error)
 }
 
 // JobService implements the create/get flows of the job API.
@@ -187,7 +182,7 @@ func (s *JobService) CreateJob(ctx context.Context, in CreateJobInput) (*CreateJ
 		return nil, fmt.Errorf("marshal queue message: %w", err)
 	}
 	result := CreateJobResult{JobID: jobID, UploadURLs: uploadURLs}
-	job := Admission{JobID: jobID, Status: string(status), RequestKey: requestKey, TTL: s.statusTTL, DueMillis: started.Add(20 * time.Second).UnixMilli()}
+	job := domain.Admission{JobID: jobID, Status: string(status), RequestKey: requestKey, TTL: s.statusTTL, DueMillis: started.Add(20 * time.Second).UnixMilli()}
 	uploadUntil, publishUntil := int64(0), started.Add(publicationWindow).Unix()
 	if len(downloads) > 0 {
 		job.DueMillis = started.UnixMilli()
@@ -254,7 +249,7 @@ func previousJob(prior string, in CreateJobInput) (*CreateJobResult, error) {
 	if previous.TaskName != in.TaskName || previous.TimeoutSec != in.TimeoutSec || !slices.Equal(previous.Arguments, in.Arguments) || !slices.Equal(previous.Filenames, in.InputFiles) {
 		return nil, ErrConflict
 	}
-	if _, err := uuid.Parse(previous.Result.JobID); err != nil || previous.Result.UploadURLs == nil || len(previous.Result.UploadURLs) != len(in.InputFiles) {
+	if id, err := uuid.Parse(previous.Result.JobID); err != nil || id.String() != previous.Result.JobID || id.Version() != 4 || id.Variant() != uuid.RFC4122 || previous.Result.UploadURLs == nil || len(previous.Result.UploadURLs) != len(in.InputFiles) {
 		return nil, errors.New("invalid stored response")
 	}
 	for i, upload := range previous.Result.UploadURLs {

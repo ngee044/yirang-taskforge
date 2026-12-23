@@ -7,7 +7,11 @@ import {
   HttpCode,
   Param,
   Post,
+  Req,
+  type RawBodyRequest,
 } from '@nestjs/common';
+import type { Request } from 'express';
+import { isUtf8 } from 'node:buffer';
 
 import { Envelope, successEnvelope } from '../common/envelope';
 import { CreateJobDto } from './dto/create-job.dto';
@@ -22,8 +26,11 @@ export class JobsController {
   @HttpCode(202)
   async create(
     @Body() dto: CreateJobDto,
+    @Req() request: RawBodyRequest<Request>,
     @Headers('idempotency-key') requestKey?: string,
   ): Promise<Envelope<CreateJobResult>> {
+    if (!request.rawBody || !isUtf8(request.rawBody))
+      throw new BadRequestException('request must be valid UTF-8');
     const suffix =
       dto.task_name === 'wordcount'
         ? '.wordcount.txt'

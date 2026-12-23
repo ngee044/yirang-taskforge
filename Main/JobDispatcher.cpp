@@ -139,7 +139,7 @@ auto JobDispatcher::process_one(void) -> std::expected<bool, std::string>
 		{
 			return std::unexpected("invalid dispatch ID");
 		}
-		const auto key = StorageKeys::pending + id;
+		const auto key = std::format("{}{}", StorageKeys::pending, id);
 		auto raw = redis_.get(key).value_or("");
 		auto update = [&](const std::string& next, int64_t due = 0) -> bool
 		{ return redis_.eval<long long>(advance, { StorageKeys::dispatch, id, key }, { std::to_string(lease_until), raw, next, std::to_string(due) }) != 0; };
@@ -203,29 +203,25 @@ auto JobDispatcher::process_one(void) -> std::expected<bool, std::string>
 												lease_until = until;
 												return true;
 											});
-			if (!ready)
+			if (!ready && (!running_.load() || now_ms() / 1000 <= upload_until + publication_window_sec))
 			{
-				if (now_ms() / 1000 <= upload_until || !running_.load())
+				// 일시적인 조회 오류를 입력 누락으로 오인하지 않고 기한 내 도착 여부를 다시 확인합니다.
+				if (running_.load())
 				{
-					return std::unexpected(std::format("dispatch [{}]: {}", id, ready.error()));
+					update(raw, now_ms() + 5000);
 				}
-				auto saved = expire("cannot verify S3 inputs before expiry", "");
-				if (!saved)
-				{
-					return std::unexpected(saved.error());
-				}
-				return true;
+				return std::unexpected(std::format("dispatch [{}]: {}", id, ready.error()));
 			}
-			if (!*ready && now / 1000 <= upload_until)
+			if (ready && !*ready && now / 1000 <= upload_until)
 			{
 				update(raw, now_ms() + 1000);
 				return true;
 			}
-			if (!*ready)
+			if (!ready || !*ready)
 			{
 				pending["cleanup"] = true;
 				auto next = boost::json::serialize(pending);
-				auto saved = expire("upload expired", next);
+				auto saved = expire(ready ? "upload expired" : "cannot verify S3 inputs before expiry", next);
 				if (!saved)
 				{
 					return std::unexpected(saved.error());

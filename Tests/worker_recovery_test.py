@@ -102,6 +102,12 @@ def main() -> None:
             encoding="utf-8",
         )
         task.chmod(0o755)
+        broken_output = path / "incomplete.sh"
+        broken_output.write_text(
+            '#!/bin/sh\nset -eu\necho first > "$2/ok.txt"\necho second > "$2/bad.txt"\nchmod 000 "$2/bad.txt"\n',
+            encoding="utf-8",
+        )
+        broken_output.chmod(0o755)
         configuration = {
             "redis_host": redis_name,
             "redis_port": 6379,
@@ -118,6 +124,7 @@ def main() -> None:
             "s3_bucket": bucket,
             "task_whitelist": [
                 {"name": "success", "executable": "/bin/true", "description": "test"},
+                {"name": "incomplete", "executable": "/app/config/incomplete.sh", "description": "test"},
                 {"name": "count", "executable": "/app/config/count.sh", "description": "test"},
             ],
             "write_file_log": 0,
@@ -265,10 +272,17 @@ def main() -> None:
                         timeout=40,
                         check=True,
                     )
+                    inputs = [{"bucket": bucket, "key": key, "method": "GET"}]
+                    if size:
+                        first = f"jobs/{file_job}/inputs/first.txt"
+                        docker(
+                            "exec", localstack, "awslocal", "s3api", "put-object", "--bucket", bucket, "--key", first
+                        )
+                        inputs.insert(0, {"bucket": bucket, "key": first, "method": "GET"})
                     send(
                         file_job,
                         "success",
-                        download_s3=[{"bucket": bucket, "key": key, "method": "GET"}],
+                        download_s3=inputs,
                         dlq_try_count=3,
                     )
                     wait_for(
@@ -287,6 +301,27 @@ def main() -> None:
                 finally:
                     docker("exec", localstack, "awslocal", "s3", "rm", uri)
             print("PASS: empty input succeeds; missing or partial local files prevent execution")
+
+            incomplete_job = str(uuid.uuid4())
+            send(incomplete_job, "incomplete", dlq_try_count=3)
+            wait_for(lambda: document(incomplete_job).get("status") in ("failed", "done"), "unreadable output")
+            wait_for(lambda: queue_size() == 0, "failed upload ACK")
+            failed_output = document(incomplete_job)
+            assert failed_output["status"] == "failed" and "cannot upload output" in failed_output["failure_reason"]
+            assert "result_download_url" not in failed_output
+            found = docker(
+                "exec",
+                localstack,
+                "awslocal",
+                "s3api",
+                "list-objects-v2",
+                "--bucket",
+                bucket,
+                "--prefix",
+                f"taskforge/receipts/{incomplete_job}.json",
+            )
+            assert not json.loads(found).get("Contents")
+            print("PASS: a failed output upload publishes neither a completion receipt nor result URLs")
 
             for raw in ("not-json", '{"trace":"keep"}'):
                 incomplete = str(uuid.uuid4())

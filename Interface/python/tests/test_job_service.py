@@ -7,9 +7,10 @@ import json
 
 import pytest
 
+from app.core.admission import Admission
 from app.core.errors import EnqueueError, IdempotencyConflict, JobNotFoundError
 from app.schemas.jobs import CreateJobRequest, InputFile
-from app.services.job_service import Admission, JobService
+from app.services.job_service import JobService
 
 
 class FakeS3:

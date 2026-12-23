@@ -9,7 +9,7 @@ import (
 
 	"github.com/redis/go-redis/v9"
 
-	"github.com/ngee044/yirang-taskforge/Interface/golang/internal/service"
+	"github.com/ngee044/yirang-taskforge/Interface/golang/internal/domain"
 )
 
 const operationTimeout = 2 * time.Second
@@ -51,6 +51,7 @@ func (r *Repository) Get(ctx context.Context, key string) (string, bool, error) 
 const reserveScript = `
 if KEYS[4] then
     local prior = redis.call('GET', KEYS[4])
+    if prior == '' then return redis.error_reply('invalid stored response') end
     if prior then return prior end
 end
 if redis.call('EXISTS', KEYS[1]) == 1 then return redis.error_reply('job id collision') end
@@ -74,7 +75,7 @@ redis.call('DEL', KEYS[2])
 redis.call('ZREM', KEYS[3], KEYS[1])
 return 1`
 
-func keys(job service.Admission) []string {
+func keys(job domain.Admission) []string {
 	names := []string{job.JobID, "taskforge:pending:" + job.JobID, "taskforge:dispatch"}
 	if job.RequestKey != "" {
 		names = append(names, job.RequestKey)
@@ -83,14 +84,14 @@ func keys(job service.Admission) []string {
 }
 
 // Reserve registers a new job or returns the previous response for this request key.
-func (r *Repository) Reserve(ctx context.Context, job service.Admission) (string, error) {
+func (r *Repository) Reserve(ctx context.Context, job domain.Admission) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, operationTimeout)
 	defer cancel()
 	return r.client.Eval(ctx, reserveScript, keys(job), job.Status, int64(job.TTL/time.Second), job.Pending, job.DueMillis, job.Replay).Text()
 }
 
 // Finish only replaces the original queued document. A fast worker may already own it.
-func (r *Repository) Finish(ctx context.Context, job service.Admission, failure string) (bool, error) {
+func (r *Repository) Finish(ctx context.Context, job domain.Admission, failure string) (bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, operationTimeout)
 	defer cancel()
 	changed, err := r.client.Eval(ctx, finishScript, keys(job), job.Pending, job.Status, failure, job.Replay).Int64()

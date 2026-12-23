@@ -63,6 +63,9 @@ namespace
 			require(!MessageValidation::validate_request(invalid), "unsafe job_id accepted");
 		}
 		auto invalid = message;
+		invalid["output_prefix"] = "taskforge/receipts/";
+		require(!MessageValidation::validate_request(invalid), "reserved receipt path accepted as task output");
+		invalid = message;
 		invalid["task"].as_object()["name"] = boost::json::parse(R"("wordcount\u0000other")");
 		require(!MessageValidation::validate_request(invalid), "truncated task name accepted");
 		invalid = message;

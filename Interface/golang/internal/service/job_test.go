@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/ngee044/yirang-taskforge/Interface/golang/internal/domain"
 )
 
 type fakeS3 struct {
@@ -45,7 +47,7 @@ func (f *fakeQueue) Enqueue(_ context.Context, body, group, jobID string) (bool,
 
 type fakeStore struct {
 	values    map[string]string
-	job       Admission
+	job       domain.Admission
 	finished  bool
 	finishErr error
 	getErr    error
@@ -65,7 +67,7 @@ func (f *fakeStore) Get(_ context.Context, key string) (string, bool, error) {
 	return value, ok, nil
 }
 
-func (f *fakeStore) Reserve(_ context.Context, job Admission) (string, error) {
+func (f *fakeStore) Reserve(_ context.Context, job domain.Admission) (string, error) {
 	if f.calls != nil {
 		*f.calls = append(*f.calls, "reserve")
 	}
@@ -80,7 +82,7 @@ func (f *fakeStore) Reserve(_ context.Context, job Admission) (string, error) {
 	return "", nil
 }
 
-func (f *fakeStore) Finish(_ context.Context, job Admission, failure string) (bool, error) {
+func (f *fakeStore) Finish(_ context.Context, job domain.Admission, failure string) (bool, error) {
 	if f.finishErr != nil {
 		return false, f.finishErr
 	}

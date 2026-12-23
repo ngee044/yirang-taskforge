@@ -35,7 +35,7 @@ export class InputFileDto {
 export class CreateJobDto {
   @IsString()
   @Matches(VALID_UNICODE)
-  @Length(1, 128)
+  @Matches(/^.{1,128}$/su, { message: 'task_name must contain 1 to 128 code points' })
   @NotContains('\0', { message: 'task_name must not contain NUL' })
   task_name!: string;
 

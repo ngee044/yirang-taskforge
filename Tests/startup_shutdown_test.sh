@@ -26,6 +26,9 @@ check_invalid_config() {
 
 check_invalid_config sqs_request_queue_url '"s3_bucket":"test"'
 check_invalid_config s3_bucket '"sqs_request_queue_url":"test.fifo"'
+check_invalid_config "Redis timeouts" '"sqs_request_queue_url":"test.fifo","s3_bucket":"test","redis_command_timeout_ms":4294967297'
+check_invalid_config "Redis timeouts" '"sqs_request_queue_url":"test.fifo","s3_bucket":"test","redis_connect_timeout_ms":1.5'
+check_invalid_config "Redis timeouts" '"sqs_request_queue_url":"test.fifo","s3_bucket":"test","redis_startup_timeout_ms":1000'
 check_invalid_config task_whitelist '"sqs_request_queue_url":"test.fifo","s3_bucket":"test"'
 check_invalid_config task_whitelist '"sqs_request_queue_url":"test.fifo","s3_bucket":"test","task_whitelist":[{"name":"","executable":"/bin/true"},{"name":"test","executable":""},{"name":"bad\u0000name","executable":"/bin/true"}]'
 

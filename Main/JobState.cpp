@@ -62,7 +62,7 @@ JobState::~JobState(void)
 if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end
 return 0
 )",
-							   { StorageKeys::lease + id_ }, { token_ });
+							   { std::format("{}{}", StorageKeys::lease, id_) }, { token_ });
 	}
 	catch (const std::exception&)
 	{
@@ -130,9 +130,10 @@ auto JobState::save(const std::string& status, const boost::json::object& update
 			token_ = std::format("{:08x}{:08x}{:08x}{:08x}", random(), random(), random(), random());
 		}
 		auto next = boost::json::serialize(document_);
-		auto changed = redis_.eval<long long>(transition, { id_, StorageKeys::lease + id_, StorageKeys::pending + id_, StorageKeys::dispatch },
-											  { original_.value_or(""), status, next, std::to_string(config_.redis_ttl_sec()), token_, lease_seconds(config_),
-												dispatch.pending, dispatch.cleanup, dispatch.score });
+		auto changed = redis_.eval<long long>(
+			transition, { id_, std::format("{}{}", StorageKeys::lease, id_), std::format("{}{}", StorageKeys::pending, id_), StorageKeys::dispatch },
+			{ original_.value_or(""), status, next, std::to_string(config_.redis_ttl_sec()), token_, lease_seconds(config_), dispatch.pending, dispatch.cleanup,
+			  dispatch.score });
 		if (!changed)
 		{
 			token_.clear();
@@ -162,7 +163,7 @@ auto JobState::refresh(bool force) -> std::expected<void, std::string>
 	}
 	try
 	{
-		if (!redis_.eval<long long>(renew, { StorageKeys::lease + id_ }, { token_, lease_seconds(config_) }))
+		if (!redis_.eval<long long>(renew, { std::format("{}{}", StorageKeys::lease, id_) }, { token_, lease_seconds(config_) }))
 		{
 			token_.clear();
 			return std::unexpected(std::format("job [{}] lost its lease", id_));

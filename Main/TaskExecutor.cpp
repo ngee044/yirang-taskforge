@@ -113,7 +113,7 @@ auto TaskExecutor::execute(const TaskDefinition& task,
 				environment.emplace_back(item);
 			}
 		}
-		environment.emplace_back("TASKFORGE_JOB_ID=" + job_id);
+		environment.emplace_back(std::format("TASKFORGE_JOB_ID={}", job_id));
 		boost::asio::io_context io_context;
 		boost::process::v2::process process(io_context, executable_path.string(), process_arguments,
 											boost::process::v2::process_stdio{ nullptr, stdout_file, stdout_file }, bp::process_environment(environment),

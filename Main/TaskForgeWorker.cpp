@@ -536,6 +536,19 @@ auto TaskForgeWorker::handle_message(const std::string& message_body) -> std::ex
 		return fail_without_retry(state, message, validated.error());
 	}
 
+	if (*terminal == "running")
+	{
+		// 장애 직전 임대가 남았더라도 이미 저장한 결과는 바로 복원할 수 있습니다.
+		auto prior = CompletionStore(*s3_object_client_, configurations_->s3_bucket()).find(job_id, message);
+		if (!prior)
+		{
+			return std::unexpected(prior.error());
+		}
+		if (*prior)
+		{
+			return complete_job(state, **prior);
+		}
+	}
 	return process_job(state, message, message_body);
 }
 
@@ -545,18 +558,6 @@ auto TaskForgeWorker::process_job(JobState& state, const boost::json::object& me
 	const auto& task = message.at("task").as_object();
 	std::string task_name = task.at("name").as_string().c_str();
 	auto chrono_begin = Logger::handle().chrono_start();
-
-	CompletionStore receipts(*s3_object_client_, configurations_->s3_bucket());
-	auto prior = receipts.find(job_id, message);
-	if (!prior)
-	{
-		return std::unexpected(prior.error());
-	}
-	if (prior->has_value())
-	{
-		Logger::handle().write(LogTypes::Information, std::format("job [{}] restoring completion from S3", job_id));
-		return complete_job(state, prior->value());
-	}
 
 	auto definition = task_executor_->find_task(task_name);
 	if (definition == std::nullopt)
@@ -573,11 +574,23 @@ auto TaskForgeWorker::process_job(JobState& state, const boost::json::object& me
 		return std::unexpected(running_saved.error());
 	}
 
+	// 선점 전 조회가 지연되는 사이 이전 워커가 결과를 저장하고 임대를 해제할 수 있습니다.
+	CompletionStore receipts(*s3_object_client_, configurations_->s3_bucket());
+	auto prior = receipts.find(job_id, message);
+	if (!prior)
+	{
+		return std::unexpected(prior.error());
+	}
+	if (*prior)
+	{
+		Logger::handle().write(LogTypes::Information, std::format("job [{}] restoring completion from S3", job_id));
+		return complete_job(state, **prior);
+	}
 	TempDirGuard temp_dir;
 	auto prepared = temp_dir.prepare(job_id);
 	if (!prepared)
 	{
-		return handle_processing_failure(state, message_body, prepared.error());
+		return handle_processing_failure(state, message, message_body, prepared.error());
 	}
 
 	auto downloaded = download_inputs(state, message, temp_dir.inputs());
@@ -591,7 +604,7 @@ auto TaskForgeWorker::process_job(JobState& state, const boost::json::object& me
 		{
 			return downloaded;
 		}
-		return handle_processing_failure(state, message_body, downloaded.error());
+		return handle_processing_failure(state, message, message_body, downloaded.error());
 	}
 
 	std::vector<std::string> arguments;
@@ -617,12 +630,12 @@ auto TaskForgeWorker::process_job(JobState& state, const boost::json::object& me
 	auto executed = task_executor_->execute(definition.value(), arguments, temp_dir.inputs(), temp_dir.outputs(), temp_dir.stdout_log(), timeout_sec, job_id);
 	if (!executed)
 	{
-		return handle_processing_failure(state, message_body, executed.error());
+		return handle_processing_failure(state, message, message_body, executed.error());
 	}
 
 	if (executed.value().exit_code != 0)
 	{
-		return handle_processing_failure(state, message_body,
+		return handle_processing_failure(state, message, message_body,
 										 std::format("task [{}] exited with code {}: {}", task_name, executed.value().exit_code, executed.value().stdout_tail));
 	}
 
@@ -635,7 +648,7 @@ auto TaskForgeWorker::process_job(JobState& state, const boost::json::object& me
 		{
 			return std::unexpected(uploaded.error());
 		}
-		return handle_processing_failure(state, message_body, uploaded.error());
+		return handle_processing_failure(state, message, message_body, uploaded.error());
 	}
 
 	// 서명 URL은 만료되므로 결과 파일 이름만 보존하고 복구할 때 다시 서명합니다.
@@ -789,6 +802,11 @@ auto TaskForgeWorker::upload_outputs(JobState& state, const std::string& output_
 		auto filename = entry.path().filename().string();
 		auto object_key = std::format("{}{}", output_prefix, filename);
 
+		// CppToolkit은 스트림을 열지 못해도 PutObject를 호출합니다.
+		if (!std::ifstream(entry.path(), std::ios::binary))
+		{
+			return std::unexpected(std::format("cannot upload output [{}]: file is unreadable", filename));
+		}
 		auto uploaded
 			= s3_client_->upload_file(Aws::String(configurations_->s3_bucket().c_str()), Aws::String(object_key.c_str()), Aws::String(entry.path().string().c_str()));
 		if (!uploaded)
@@ -825,25 +843,16 @@ auto TaskForgeWorker::fail_without_retry(JobState& state, const boost::json::obj
 	return {};
 }
 
-auto TaskForgeWorker::handle_processing_failure(JobState& state, const std::string& message_body, const std::string& reason) -> std::expected<void, std::string>
+auto TaskForgeWorker::handle_processing_failure(JobState& state, boost::json::object republish, const std::string& message_body, const std::string& reason)
+	-> std::expected<void, std::string>
 {
 	const auto& job_id = state.id();
 	Logger::handle().write(LogTypes::Error, std::format("job [{}] failed: {}", job_id, boost::json::serialize(boost::json::string(reason))));
-	boost::json::object republish;
-	try
-	{
-		republish = boost::json::parse(message_body).as_object();
-	}
-	catch (const std::exception&)
-	{
-		republish["job_id"] = job_id;
-	}
-
 	// 재시도 횟수의 SSOT는 메시지의 dlq_try_count입니다. 이 값을 판독하지 않으면
 	// 로컬 DLQ 파일이 소실된 인스턴스에서 카운트가 리셋되고, 이미 사용한 dedup ID를
 	// 재사용해 재시도 메시지가 조용히 폐기됩니다(작업이 비터미널 상태로 고착)
 	int inbound_try_count = 0;
-	if (republish.contains("dlq_try_count") && republish.at("dlq_try_count").is_int64())
+	if (republish.contains("dlq_try_count"))
 	{
 		inbound_try_count = (int)republish.at("dlq_try_count").as_int64();
 	}

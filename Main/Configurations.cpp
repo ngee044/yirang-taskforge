@@ -8,6 +8,7 @@
 
 #include <filesystem>
 #include <format>
+#include <limits>
 
 using namespace Utilities;
 
@@ -219,9 +220,16 @@ auto Configurations::load(void) -> void
 	read_int("redis_port", redis_port_);
 	read_int("redis_db_index", redis_db_index_);
 	read_long("redis_ttl_sec", redis_ttl_sec_);
-	read_int("redis_connect_timeout_ms", redis_connect_timeout_ms_);
-	read_int("redis_command_timeout_ms", redis_command_timeout_ms_);
-	read_int("redis_startup_timeout_ms", redis_startup_timeout_ms_);
+	auto read_timeout = [&message](const char* key, int& target)
+	{
+		if (const auto* value = message.if_contains(key))
+		{
+			target = (value->is_int64() && value->as_int64() > 0 && value->as_int64() <= std::numeric_limits<int>::max()) ? static_cast<int>(value->as_int64()) : 0;
+		}
+	};
+	read_timeout("redis_connect_timeout_ms", redis_connect_timeout_ms_);
+	read_timeout("redis_command_timeout_ms", redis_command_timeout_ms_);
+	read_timeout("redis_startup_timeout_ms", redis_startup_timeout_ms_);
 
 	read_string("aws_region", aws_region_);
 	read_string("aws_access_key", aws_access_key_);

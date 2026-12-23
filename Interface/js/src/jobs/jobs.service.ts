@@ -1,6 +1,6 @@
 import { Inject, Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { v4 as uuidv4 } from 'uuid';
+import { v4 as uuidv4, validate as validUuid, version as uuidVersion } from 'uuid';
 
 import {
   CatalogNotFoundError,
@@ -85,7 +85,9 @@ export class JobsService {
       if (
         !result ||
         typeof result.job_id !== 'string' ||
-        !isJobId(result.job_id) ||
+        !validUuid(result.job_id) ||
+        uuidVersion(result.job_id) !== 4 ||
+        result.job_id !== result.job_id.toLowerCase() ||
         !Array.isArray(result.upload_urls) ||
         result.upload_urls.length !== inputFiles.length ||
         result.upload_urls.some(

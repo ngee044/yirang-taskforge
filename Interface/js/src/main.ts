@@ -12,7 +12,10 @@ async function bootstrap(): Promise<void> {
   const config = loadConfiguration();
   validateRequired(config);
 
-  const app = await NestFactory.create<NestExpressApplication>(AppModule, { bodyParser: false });
+  const app = await NestFactory.create<NestExpressApplication>(AppModule, {
+    bodyParser: false,
+    rawBody: true,
+  });
   app.useBodyParser('json', { limit: 65536 });
 
   app.useGlobalPipes(

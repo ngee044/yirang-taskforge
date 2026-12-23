@@ -50,7 +50,8 @@ private:
 	auto complete_job(JobState& state, const boost::json::object& receipt) -> std::expected<void, std::string>;
 	auto download_inputs(JobState& state, const boost::json::object& message, const std::filesystem::path& inputs_dir) -> std::expected<void, std::string>;
 	auto upload_outputs(JobState& state, const std::string& output_prefix, const std::filesystem::path& outputs_dir) -> std::expected<boost::json::array, std::string>;
-	auto handle_processing_failure(JobState& state, const std::string& message_body, const std::string& reason) -> std::expected<void, std::string>;
+	auto handle_processing_failure(JobState& state, boost::json::object republish, const std::string& message_body, const std::string& reason)
+		-> std::expected<void, std::string>;
 	auto fail_without_retry(JobState& state, const boost::json::object& message, const std::string& reason) -> std::expected<void, std::string>;
 
 	std::shared_ptr<Configurations> configurations_;

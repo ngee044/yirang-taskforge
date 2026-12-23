@@ -18,6 +18,7 @@ export interface Admission {
 const RESERVE = `
 if KEYS[4] then
     local prior = redis.call('GET', KEYS[4])
+    if prior == '' then return redis.error_reply('invalid stored response') end
     if prior then return prior end
 end
 if redis.call('EXISTS', KEYS[1]) == 1 then return redis.error_reply('job id collision') end
