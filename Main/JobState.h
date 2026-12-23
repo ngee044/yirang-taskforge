@@ -20,7 +20,8 @@ public:
 
 	auto id(void) const -> const std::string&;
 	auto load(void) -> std::expected<std::string, std::string>;
-	auto save(const std::string& status, const boost::json::object& updates, const std::string& expected_pending = "") -> std::expected<void, std::string>;
+	auto save(const std::string& status, const boost::json::object& updates, const std::string& expected_pending = "", const std::string& cleanup = "")
+		-> std::expected<void, std::string>;
 	auto refresh(bool force = false) -> std::expected<void, std::string>;
 	static auto timestamp(void) -> std::string;
 

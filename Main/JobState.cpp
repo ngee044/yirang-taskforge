@@ -22,7 +22,9 @@ elseif ARGV[5] ~= '' then
 elseif owner and ARGV[2] ~= 'done' then
     return 0
 end
-if pending then
+if ARGV[8] ~= '' then
+    redis.call('SET', KEYS[3], ARGV[8])
+elseif pending then
     redis.call('ZREM', KEYS[4], KEYS[1])
     redis.call('DEL', KEYS[3])
 end
@@ -76,7 +78,8 @@ auto JobState::load(void) -> std::expected<std::string, std::string>
 	}
 }
 
-auto JobState::save(const std::string& status, const boost::json::object& updates, const std::string& expected_pending) -> std::expected<void, std::string>
+auto JobState::save(const std::string& status, const boost::json::object& updates, const std::string& expected_pending, const std::string& cleanup)
+	-> std::expected<void, std::string>
 {
 	document_["job_id"] = id_;
 	document_["status"] = status;
@@ -100,9 +103,9 @@ auto JobState::save(const std::string& status, const boost::json::object& update
 			token_ = std::format("{:08x}{:08x}{:08x}{:08x}", random(), random(), random(), random());
 		}
 		auto next = boost::json::serialize(document_);
-		auto changed
-			= redis_.eval<long long>(transition, { id_, "taskforge:lease:" + id_, "taskforge:pending:" + id_, "taskforge:dispatch" },
-									 { original_.value_or(""), status, next, std::to_string(config_.redis_ttl_sec()), token_, lease_seconds(config_), expected_pending });
+		auto changed = redis_.eval<long long>(
+			transition, { id_, "taskforge:lease:" + id_, "taskforge:pending:" + id_, "taskforge:dispatch" },
+			{ original_.value_or(""), status, next, std::to_string(config_.redis_ttl_sec()), token_, lease_seconds(config_), expected_pending, cleanup });
 		if (!changed)
 		{
 			return std::unexpected(std::format("job [{}] status or lease changed", id_));
@@ -133,7 +136,7 @@ auto JobState::refresh(bool force) -> std::expected<void, std::string>
 		{
 			return std::unexpected(std::format("job [{}] lost its lease", id_));
 		}
-		refresh_at_ = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+		refresh_at_ = std::chrono::steady_clock::now() + std::chrono::seconds(20LL + (force ? config_.default_timeout_sec() : 0));
 		return {};
 	}
 	catch (const sw::redis::Error& error)

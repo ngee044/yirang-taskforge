@@ -9,6 +9,7 @@ project(${PROGRAM_NAME} VERSION 1.0.0.0)
 set(HEADER_FILES
 	CompletionStore.h
 	Configurations.h
+	JobDispatcher.h
 	JobState.h
 	MessageValidation.h
 	TaskDLQ.h
@@ -19,6 +20,7 @@ set(HEADER_FILES
 set(SOURCE_FILES
 	CompletionStore.cpp
 	Configurations.cpp
+	JobDispatcher.cpp
 	JobState.cpp
 	MessageValidation.cpp
 	TaskDLQ.cpp

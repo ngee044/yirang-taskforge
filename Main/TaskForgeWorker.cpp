@@ -2,6 +2,7 @@
 
 #include "CompletionStore.h"
 #include "Job.h"
+#include "JobDispatcher.h"
 #include "JobPriorities.h"
 #include "Logger.h"
 #include "MessageValidation.h"
@@ -197,10 +198,10 @@ auto TaskForgeWorker::start(void) -> std::expected<void, std::string>
 		return std::unexpected(std::format("cannot connect aws service: {}", aws_connected.error()));
 	}
 
-	auto monitor_started = start_dlq_backlog_monitor();
+	auto monitor_started = start_background_jobs();
 	if (!monitor_started)
 	{
-		return std::unexpected(std::format("cannot start dlq backlog monitor: {}", monitor_started.error()));
+		return std::unexpected(std::format("cannot start background jobs: {}", monitor_started.error()));
 	}
 
 	Logger::handle().write(LogTypes::Information, "TaskForgeWorker started");
@@ -245,7 +246,8 @@ auto TaskForgeWorker::create_thread_pool(void) -> std::expected<void, std::strin
 {
 	thread_pool_ = std::make_shared<ThreadPool>("TaskForgeWorkerPool");
 
-	// SQS 소비는 SDK가 소유하며 이 풀은 DLQ 모니터만 실행합니다.
+	// S3 확인과 DLQ 관측은 SQS 소비 스레드를 점유하지 않습니다.
+	thread_pool_->push(std::make_shared<ThreadWorker>(std::vector<JobPriorities>{ JobPriorities::LongTerm }));
 	thread_pool_->push(std::make_shared<ThreadWorker>(std::vector<JobPriorities>{ JobPriorities::LongTerm }));
 
 	return thread_pool_->start();
@@ -429,10 +431,34 @@ auto TaskForgeWorker::connect_aws_service(void) -> std::expected<void, std::stri
 	return {};
 }
 
-auto TaskForgeWorker::start_dlq_backlog_monitor(void) -> std::expected<void, std::string>
+auto TaskForgeWorker::start_background_jobs(void) -> std::expected<void, std::string>
 {
-	return thread_pool_->push(
-		std::make_shared<Job>(JobPriorities::LongTerm, [this]() -> std::expected<void, std::string> { return dlq_backlog_monitor(); }, "dlq_backlog_monitor"));
+	auto monitor = thread_pool_->push(std::make_shared<Job>(JobPriorities::LongTerm, [this]() { return dlq_backlog_monitor(); }, "dlq_backlog_monitor"));
+	if (!monitor)
+	{
+		return monitor;
+	}
+	return thread_pool_->push(std::make_shared<Job>(JobPriorities::LongTerm, [this]() { return dispatch_pending(); }, "dispatch_pending"));
+}
+
+auto TaskForgeWorker::dispatch_pending(void) -> std::expected<void, std::string>
+{
+	JobDispatcher dispatcher(*configurations_, *redis_client_, *s3_object_client_, *sqs_publisher_, running_);
+	while (running_.load())
+	{
+		auto processed = dispatcher.process_one();
+		if (processed && *processed)
+		{
+			continue;
+		}
+		if (!processed)
+		{
+			Logger::handle().write(LogTypes::Warning, processed.error());
+		}
+		std::unique_lock lock(stop_mutex_);
+		stop_condition_.wait_for(lock, std::chrono::milliseconds(processed ? 250 : 1000), [this]() { return !running_.load(); });
+	}
+	return {};
 }
 
 auto TaskForgeWorker::dlq_backlog_monitor(void) -> std::expected<void, std::string>

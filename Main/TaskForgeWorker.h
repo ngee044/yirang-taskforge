@@ -41,7 +41,8 @@ private:
 	auto upload_task_catalog(void) -> std::expected<void, std::string>;
 	auto connect_aws_service(void) -> std::expected<void, std::string>;
 	auto make_client_config(void) const -> Aws::Client::ClientConfiguration;
-	auto start_dlq_backlog_monitor(void) -> std::expected<void, std::string>;
+	auto start_background_jobs(void) -> std::expected<void, std::string>;
+	auto dispatch_pending(void) -> std::expected<void, std::string>;
 
 	auto handle_message(const std::string& message_body) -> std::expected<void, std::string>;
 	auto process_job(JobState& state, const boost::json::object& message, const std::string& message_body) -> std::expected<void, std::string>;
