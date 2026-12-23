@@ -52,6 +52,9 @@ class QueueEndpoint(BaseHTTPRequestHandler):
         mode = args[0] if args else "wire"
         if mode == "disconnected":
             return
+        if mode in ("RequestTimeout", "RequestThrottled", "ValidationException"):
+            self.reply(400, {"__type": mode, "message": "test SQS error"})
+            return
         if mode != "rejected":
             request["QueueUrl"] = queue_url if mode in ("lost-reply", "fast-worker") else wire_url
             response = sqs.send_message(**request)
@@ -70,8 +73,8 @@ class QueueEndpoint(BaseHTTPRequestHandler):
         self.send_response(code)
         self.send_header("Content-Type", "application/x-amz-json-1.0")
         self.send_header("Content-Length", str(len(data)))
-        if code == 403:
-            self.send_header("x-amzn-errortype", "AccessDeniedException")
+        if code >= 400:
+            self.send_header("x-amzn-errortype", body["__type"])
         self.end_headers()
         self.wfile.write(data)
 
@@ -207,26 +210,35 @@ def boundaries(lang: str) -> None:
 def fault_scenarios() -> list[str]:
     delayed = []
     for lang in ports:
-        for mode in ("rejected", "disconnected", "lost-reply", "fast-worker"):
+        for mode in (
+            "rejected",
+            "ValidationException",
+            "disconnected",
+            "RequestThrottled",
+            "RequestTimeout",
+            "lost-reply",
+            "fast-worker",
+        ):
+            rejected = mode in ("rejected", "ValidationException")
             key = str(uuid.uuid4())
             data = {"task_name": "success", "arguments": [mode]}
             start = len(calls)
-            created = post(lang, data, 500 if mode == "rejected" else 202, key)
+            created = post(lang, data, 500 if rejected else 202, key)
             assert len(calls) == start + 1
             job = calls[-1]
-            if mode == "rejected":
+            if rejected:
                 assert status(job)["status"] == "failed" and status(job)["failure_reason"] == "queue rejected request"
                 assert not db.exists("taskforge:request:" + key, "taskforge:pending:" + job)
                 continue
             assert job == created["job_id"] and created["upload_urls"] == []
             assert post(lang, data, key=key) == created and calls.count(job) == 1
-            if mode == "disconnected":
+            if mode in ("disconnected", "RequestThrottled", "RequestTimeout"):
                 assert status(job)["status"] == "queued" and db.exists("taskforge:pending:" + job)
                 delayed.append(job)
             else:
                 wait(lambda job=job: status(job).get("status") == "done", mode)
                 assert not db.exists("taskforge:pending:" + job)
-        print(f"PASS {lang}: rejection, lost request, lost reply, early completion and request replay")
+        print(f"PASS {lang}: rejections, throttling, timeouts, response loss, early completion and replay")
     return delayed
 
 

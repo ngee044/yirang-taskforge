@@ -6,6 +6,21 @@ import boto3
 from botocore.config import Config as BotoConfig
 from botocore.exceptions import BotoCoreError, ClientError
 
+_TRANSIENT_ERRORS = {
+    "RequestTimeout",
+    "RequestTimeoutException",
+    "InternalError",
+    "RequestThrottled",
+    "RequestThrottledException",
+    "Throttling",
+    "ThrottlingException",
+    "ThrottledException",
+    "TooManyRequestsException",
+    "KmsThrottled",
+    "RequestLimitExceeded",
+    "SlowDown",
+}
+
 
 class SQSRepository:
     def __init__(self, region: str, endpoint_url: str, queue_url: str) -> None:
@@ -28,7 +43,8 @@ class SQSRepository:
             )
         except ClientError as exc:
             status = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode", 0)
-            if 400 <= status < 500 and status not in (408, 429):
+            code = exc.response.get("Error", {}).get("Code")
+            if 400 <= status < 500 and status not in (408, 429) and code not in _TRANSIENT_ERRORS:
                 raise
             return False
         except BotoCoreError:

@@ -15,6 +15,21 @@ import {
   AWS_REQUEST_TIMEOUT_MS,
 } from './timeouts';
 
+const TRANSIENT_ERRORS = new Set([
+  'RequestTimeout',
+  'RequestTimeoutException',
+  'InternalError',
+  'RequestThrottled',
+  'RequestThrottledException',
+  'Throttling',
+  'ThrottlingException',
+  'ThrottledException',
+  'TooManyRequestsException',
+  'KmsThrottled',
+  'RequestLimitExceeded',
+  'SlowDown',
+]);
+
 // SQS FIFO 발행 어댑터. 복구 발행도 같은 작업 ID로 중복을 제거합니다.
 @Injectable()
 export class SqsService {
@@ -53,8 +68,8 @@ export class SqsService {
       );
       return true;
     } catch (error) {
-      const status =
-        error instanceof SQSServiceException ? error.$metadata.httpStatusCode : undefined;
+      if (!(error instanceof SQSServiceException) || TRANSIENT_ERRORS.has(error.name)) return false;
+      const status = error.$metadata.httpStatusCode;
       if (status !== undefined && status >= 400 && status < 500 && status !== 408 && status !== 429)
         throw error;
       return false;

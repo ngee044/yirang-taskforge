@@ -42,7 +42,7 @@ func (p *Producer) Enqueue(ctx context.Context, body, messageGroupID, jobID stri
 	}, func(options *sqs.Options) { options.RetryMaxAttempts = 1 })
 	if err != nil {
 		var response interface{ HTTPStatusCode() int }
-		if errors.As(err, &response) {
+		if errors.As(err, &response) && !transientServiceError(err) {
 			if status := response.HTTPStatusCode(); status >= 400 && status < 500 && status != 408 && status != 429 {
 				return false, fmt.Errorf("send message: %w", err)
 			}
@@ -51,6 +51,22 @@ func (p *Producer) Enqueue(ctx context.Context, body, messageGroupID, jobID stri
 		return false, nil
 	}
 	return true, nil
+}
+
+// SQS can also return HTTP 400 for throttling and service timeouts.
+func transientServiceError(err error) bool {
+	var serviceError interface{ ErrorCode() string }
+	if !errors.As(err, &serviceError) {
+		return false
+	}
+	switch serviceError.ErrorCode() {
+	case "RequestTimeout", "RequestTimeoutException", "InternalError",
+		"RequestThrottled", "RequestThrottledException", "Throttling",
+		"ThrottlingException", "ThrottledException", "TooManyRequestsException",
+		"KmsThrottled", "RequestLimitExceeded", "SlowDown":
+		return true
+	}
+	return false
 }
 
 // Ping verifies the queue is reachable.
