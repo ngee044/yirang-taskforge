@@ -3,14 +3,29 @@
 from __future__ import annotations
 
 import json
+import logging
 import uuid
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Protocol
 
 import anyio.to_thread
 
-from app.core.errors import CatalogNotFoundError, EnqueueError, JobNotFoundError
+from app.core.errors import CatalogNotFoundError, EnqueueError, IdempotencyConflict, JobNotFoundError
 from app.schemas.jobs import CreateJobRequest, CreateJobResponse, UploadURL
+
+logger = logging.getLogger("taskforge")
+
+
+@dataclass(frozen=True)
+class Admission:
+    job_id: str
+    status: str
+    pending: str
+    due_ms: int
+    ttl: int
+    request_key: str
+    replay: str
 
 
 class S3Presigner(Protocol):
@@ -21,17 +36,15 @@ class S3Presigner(Protocol):
 
 
 class QueueProducer(Protocol):
-    def enqueue(self, body: str, message_group_id: str) -> None: ...
+    def enqueue(self, body: str, message_group_id: str, job_id: str) -> bool: ...
 
 
 class StatusStore(Protocol):
     async def get(self, key: str) -> str | None: ...
 
-    async def set(self, key: str, value: str, ttl_sec: int) -> None: ...
+    async def reserve(self, job: Admission) -> str: ...
 
-
-def _utc_now() -> str:
-    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    async def finish(self, job: Admission, failure: str) -> None: ...
 
 
 class JobService:
@@ -51,9 +64,10 @@ class JobService:
         self._status_ttl_sec = status_ttl_sec
         self._message_group_id = message_group_id
 
-    async def create_job(self, request: CreateJobRequest) -> CreateJobResponse:
+    async def create_job(self, request: CreateJobRequest, request_key: str = "") -> CreateJobResponse:
         job_id = str(uuid.uuid4())
-        now = _utc_now()
+        started = datetime.now(UTC)
+        now = started.strftime("%Y-%m-%dT%H:%M:%SZ")
 
         upload_urls: list[UploadURL] = []
         downloads: list[dict[str, str]] = []
@@ -65,16 +79,13 @@ class JobService:
             downloads.append({"bucket": self._s3.bucket, "key": key, "method": "GET"})
 
         # 계약 #2: queued 상태를 SQS 발행 이전에 기록해 워커의 running 갱신을 덮어쓰지 않게 한다
-        status_document = json.dumps(
-            {
-                "job_id": job_id,
-                "task_name": request.task_name,
-                "status": "queued",
-                "enqueued_at": now,
-                "updated_at": now,
-            }
-        )
-        await self._store.set(job_id, status_document, self._status_ttl_sec)
+        status = {
+            "job_id": job_id,
+            "task_name": request.task_name,
+            "status": "queued",
+            "enqueued_at": now,
+            "updated_at": now,
+        }
 
         # 계약 #1: SQS 요청 메시지 (docs/API.md)
         task: dict[str, object] = {"name": request.task_name, "arguments": request.arguments}
@@ -89,15 +100,64 @@ class JobService:
                 "download_s3": downloads,
                 "output_prefix": f"jobs/{job_id}/outputs/",
                 "enqueued_at": now,
-            }
+            },
+            ensure_ascii=False,
         )
 
-        try:
-            await anyio.to_thread.run_sync(self._queue.enqueue, message, self._message_group_id)
-        except Exception as exc:
-            raise EnqueueError(f"cannot enqueue job: {exc}") from exc
+        result = CreateJobResponse(job_id=job_id, upload_urls=upload_urls)
+        start_sec = int(started.timestamp())
+        pending = {
+            "body": message,
+            "group_id": self._message_group_id,
+            "upload_until": start_sec + self._presign_ttl_sec if downloads else 0,
+            "publish_until": 0 if downloads else start_sec + 120,
+        }
+        identity = {
+            "task_name": request.task_name,
+            "arguments": request.arguments,
+            "filenames": [file.filename for file in request.input_files],
+            "timeout_sec": request.timeout_sec or 0,
+        }
+        min_ttl = 120 + (self._presign_ttl_sec if downloads else 0)
+        job = Admission(
+            job_id=job_id,
+            status=json.dumps(status),
+            pending=json.dumps(pending, ensure_ascii=False),
+            due_ms=int(started.timestamp() * 1000) + (0 if downloads else 20000),
+            ttl=max(self._status_ttl_sec, min_ttl) if self._status_ttl_sec else 0,
+            request_key=request_key,
+            replay=json.dumps({**identity, "result": result.model_dump()}) if request_key else "",
+        )
+        prior = await self._store.reserve(job)
+        if prior:
+            previous = json.loads(prior)
+            response = previous.pop("result")
+            if previous != identity:
+                raise IdempotencyConflict("idempotency key already used for another request")
+            return CreateJobResponse.model_validate(response)
+        if not downloads:
+            try:
+                confirmed = await anyio.to_thread.run_sync(self._queue.enqueue, message, self._message_group_id, job_id)
+            except Exception as exc:
+                status.update(
+                    status="failed",
+                    failure_reason="queue rejected request",
+                    updated_at=datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                )
+                await self._finish(job, json.dumps(status))
+                raise EnqueueError("queue rejected request") from exc
+            if confirmed:
+                await self._finish(job, "")
+            else:
+                logger.warning("queue delivery unconfirmed [job_id=%s]", job_id)
+        return result
 
-        return CreateJobResponse(job_id=job_id, upload_urls=upload_urls)
+    async def _finish(self, job: Admission, failure: str) -> None:
+        try:
+            await self._store.finish(job, failure)
+        except Exception:
+            # 워커가 원본 발행 기록을 회수합니다. 요청 키와 서명 URL은 기록하지 않습니다.
+            logger.warning("dispatch confirmation deferred [job_id=%s]", job.job_id)
 
     async def get_job(self, job_id: str) -> dict[str, object]:
         value = await self._store.get(job_id)

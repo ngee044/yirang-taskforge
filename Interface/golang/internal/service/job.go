@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
+	"slices"
 	"time"
 
 	"github.com/google/uuid"
@@ -13,6 +15,24 @@ import (
 
 // ErrNotFound is returned when a job or catalog document does not exist.
 var ErrNotFound = errors.New("service: not found")
+
+// ErrConflict means that an idempotency key was reused for a different request.
+var ErrConflict = errors.New("idempotency key already used for another request")
+
+// Admission bundles the initial public status and private dispatch record.
+type Admission struct {
+	JobID, Status, Pending, RequestKey, Replay string
+	TTL                                        time.Duration
+	DueMillis                                  int64
+}
+
+type replayRecord struct {
+	TaskName   string          `json:"task_name"`
+	Arguments  []string        `json:"arguments"`
+	Filenames  []string        `json:"filenames"`
+	TimeoutSec int             `json:"timeout_sec"`
+	Result     CreateJobResult `json:"result"`
+}
 
 // S3Presigner is the storage capability the job service needs.
 type S3Presigner interface {
@@ -22,13 +42,14 @@ type S3Presigner interface {
 
 // QueueProducer publishes job request messages.
 type QueueProducer interface {
-	Enqueue(ctx context.Context, body, messageGroupID string) error
+	Enqueue(ctx context.Context, body, messageGroupID, jobID string) (confirmed bool, err error)
 }
 
 // StatusStore reads/writes job status documents.
 type StatusStore interface {
 	Get(ctx context.Context, key string) (value string, found bool, err error)
-	Set(ctx context.Context, key, value string, ttl time.Duration) error
+	Reserve(ctx context.Context, job Admission) (prior string, err error)
+	Finish(ctx context.Context, job Admission, failure string) error
 }
 
 // JobService implements the create/get flows of the job API.
@@ -55,6 +76,7 @@ func NewJobService(s3 S3Presigner, queue QueueProducer, store StatusStore, presi
 
 // CreateJobInput is the validated request payload.
 type CreateJobInput struct {
+	RequestKey string
 	TaskName   string
 	Arguments  []string
 	InputFiles []string
@@ -105,13 +127,12 @@ type initialStatus struct {
 	UpdatedAt  string `json:"updated_at"`
 }
 
-// CreateJob issues a job_id, presigns input uploads, records the queued
-// status, and publishes the request message. The queued status is written
-// BEFORE the SQS publish so the worker's running update can never be
-// overwritten by the initial document.
+// CreateJob reserves status and dispatch atomically. The worker releases jobs
+// with inputs after checking S3. Input-free jobs use the immediate send path.
 func (s *JobService) CreateJob(ctx context.Context, in CreateJobInput) (*CreateJobResult, error) {
 	jobID := uuid.NewString()
-	now := time.Now().UTC().Format(time.RFC3339)
+	started := time.Now().UTC()
+	now := started.Format(time.RFC3339)
 
 	uploadURLs := make([]UploadURL, 0, len(in.InputFiles))
 	downloads := make([]queueDownloadS3, 0, len(in.InputFiles))
@@ -137,10 +158,6 @@ func (s *JobService) CreateJob(ctx context.Context, in CreateJobInput) (*CreateJ
 	if err != nil {
 		return nil, fmt.Errorf("marshal status: %w", err)
 	}
-	if err := s.store.Set(ctx, jobID, string(status), s.statusTTL); err != nil {
-		return nil, fmt.Errorf("record queued status: %w", err)
-	}
-
 	message, err := json.Marshal(queueMessage{
 		JobID:        jobID,
 		Mode:         "execute",
@@ -152,11 +169,67 @@ func (s *JobService) CreateJob(ctx context.Context, in CreateJobInput) (*CreateJ
 	if err != nil {
 		return nil, fmt.Errorf("marshal queue message: %w", err)
 	}
-	if err := s.queue.Enqueue(ctx, string(message), s.groupID); err != nil {
-		return nil, fmt.Errorf("enqueue job: %w", err)
+	result := CreateJobResult{JobID: jobID, UploadURLs: uploadURLs}
+	job := Admission{JobID: jobID, Status: string(status), RequestKey: in.RequestKey, TTL: s.statusTTL, DueMillis: started.Add(20 * time.Second).UnixMilli()}
+	uploadUntil, publishUntil := int64(0), started.Unix()+120
+	if len(downloads) > 0 {
+		job.DueMillis = started.UnixMilli()
+		uploadUntil, publishUntil = started.Add(s.presignTTL).Unix(), 0
 	}
-
-	return &CreateJobResult{JobID: jobID, UploadURLs: uploadURLs}, nil
+	if job.TTL > 0 {
+		minTTL := 120 * time.Second
+		if len(downloads) > 0 {
+			minTTL += s.presignTTL
+		}
+		job.TTL = max(job.TTL, minTTL)
+	}
+	pending, err := json.Marshal(map[string]any{"body": string(message), "group_id": s.groupID, "upload_until": uploadUntil, "publish_until": publishUntil})
+	if err != nil {
+		return nil, err
+	}
+	job.Pending = string(pending)
+	if in.RequestKey != "" {
+		replay, err := json.Marshal(replayRecord{in.TaskName, emptyIfNil(in.Arguments), emptyIfNil(in.InputFiles), in.TimeoutSec, result})
+		if err != nil {
+			return nil, err
+		}
+		job.Replay = string(replay)
+	}
+	prior, err := s.store.Reserve(ctx, job)
+	if err != nil {
+		return nil, fmt.Errorf("reserve job: %w", err)
+	}
+	if prior != "" {
+		var previous replayRecord
+		if err := json.Unmarshal([]byte(prior), &previous); err != nil {
+			return nil, fmt.Errorf("decode prior job: %w", err)
+		}
+		if previous.TaskName != in.TaskName || previous.TimeoutSec != in.TimeoutSec || !slices.Equal(previous.Arguments, in.Arguments) || !slices.Equal(previous.Filenames, in.InputFiles) {
+			return nil, ErrConflict
+		}
+		return &previous.Result, nil
+	}
+	if len(downloads) == 0 {
+		confirmed, sendErr := s.queue.Enqueue(ctx, string(message), s.groupID, jobID)
+		if confirmed || sendErr != nil {
+			failure := ""
+			if sendErr != nil {
+				failed, err := json.Marshal(map[string]string{"job_id": jobID, "task_name": in.TaskName, "status": "failed", "enqueued_at": now, "updated_at": time.Now().UTC().Format(time.RFC3339), "failure_reason": "queue rejected request"})
+				if err != nil {
+					return nil, err
+				}
+				failure = string(failed)
+			}
+			// Finish the reservation even when the client has already disconnected.
+			if err := s.store.Finish(context.WithoutCancel(ctx), job, failure); err != nil {
+				slog.Warn("dispatch confirmation deferred", "job_id", jobID)
+			}
+			if sendErr != nil {
+				return nil, fmt.Errorf("enqueue job: %w", sendErr)
+			}
+		}
+	}
+	return &result, nil
 }
 
 // GetJob returns the raw status document stored by the worker.

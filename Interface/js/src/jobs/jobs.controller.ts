@@ -1,4 +1,13 @@
-import { BadRequestException, Body, Controller, Get, HttpCode, Param, Post } from '@nestjs/common';
+import {
+  BadRequestException,
+  Body,
+  Controller,
+  Get,
+  Headers,
+  HttpCode,
+  Param,
+  Post,
+} from '@nestjs/common';
 
 import { Envelope, successEnvelope } from '../common/envelope';
 import { CreateJobDto } from './dto/create-job.dto';
@@ -11,7 +20,10 @@ export class JobsController {
 
   @Post('jobs')
   @HttpCode(202)
-  async create(@Body() dto: CreateJobDto): Promise<Envelope<CreateJobResult>> {
+  async create(
+    @Body() dto: CreateJobDto,
+    @Headers('idempotency-key') requestKey?: string,
+  ): Promise<Envelope<CreateJobResult>> {
     const suffix =
       dto.task_name === 'wordcount'
         ? '.wordcount.txt'
@@ -23,7 +35,13 @@ export class JobsController {
     ) {
       throw new BadRequestException('input or output filename exceeds 255 bytes');
     }
-    const result = await this.jobs.createJob(dto);
+    if (
+      requestKey !== undefined &&
+      !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i.test(requestKey)
+    ) {
+      throw new BadRequestException('Idempotency-Key must be a UUID v4');
+    }
+    const result = await this.jobs.createJob(dto, requestKey?.toLowerCase());
     return successEnvelope(result);
   }
 

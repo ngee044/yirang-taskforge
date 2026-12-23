@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/redis/go-redis/v9"
+
+	"github.com/ngee044/yirang-taskforge/Interface/golang/internal/service"
 )
 
 const operationTimeout = 2 * time.Second
@@ -46,15 +48,50 @@ func (r *Repository) Get(ctx context.Context, key string) (string, bool, error) 
 	return value, true, nil
 }
 
-// Set stores a raw string value with the given TTL (0 keeps the key forever).
-func (r *Repository) Set(ctx context.Context, key, value string, ttl time.Duration) error {
+const reserveScript = `
+if KEYS[4] then
+    local prior = redis.call('GET', KEYS[4])
+    if prior then return prior end
+end
+if redis.call('EXISTS', KEYS[1]) == 1 then return redis.error_reply('job id collision') end
+redis.call('ZADD', KEYS[3], ARGV[4], KEYS[1])
+redis.call('SET', KEYS[2], ARGV[3])
+redis.call('SET', KEYS[1], ARGV[1])
+if tonumber(ARGV[2]) > 0 then redis.call('EXPIRE', KEYS[1], ARGV[2]) end
+if KEYS[4] then
+    redis.call('SET', KEYS[4], ARGV[5], 'EX', tonumber(ARGV[2]) > 0 and ARGV[2] or 86400)
+end
+return ''`
+
+const finishScript = `
+if redis.call('GET', KEYS[2]) ~= ARGV[1] then return 0 end
+if ARGV[3] ~= '' and redis.call('GET', KEYS[1]) == ARGV[2] then
+    redis.call('SET', KEYS[1], ARGV[3], 'KEEPTTL')
+    if KEYS[4] and redis.call('GET', KEYS[4]) == ARGV[4] then redis.call('DEL', KEYS[4]) end
+end
+redis.call('DEL', KEYS[2])
+return redis.call('ZREM', KEYS[3], KEYS[1])`
+
+func keys(job service.Admission) []string {
+	names := []string{job.JobID, "taskforge:pending:" + job.JobID, "taskforge:dispatch"}
+	if job.RequestKey != "" {
+		names = append(names, "taskforge:request:"+job.RequestKey)
+	}
+	return names
+}
+
+// Reserve registers a new job or returns the previous response for this request key.
+func (r *Repository) Reserve(ctx context.Context, job service.Admission) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, operationTimeout)
 	defer cancel()
+	return r.client.Eval(ctx, reserveScript, keys(job), job.Status, int64(job.TTL/time.Second), job.Pending, job.DueMillis, job.Replay).Text()
+}
 
-	if err := r.client.Set(ctx, key, value, ttl).Err(); err != nil {
-		return fmt.Errorf("redis set %s: %w", key, err)
-	}
-	return nil
+// Finish only replaces the original queued document. A fast worker may already own it.
+func (r *Repository) Finish(ctx context.Context, job service.Admission, failure string) error {
+	ctx, cancel := context.WithTimeout(ctx, operationTimeout)
+	defer cancel()
+	return r.client.Eval(ctx, finishScript, keys(job), job.Pending, job.Status, failure, job.Replay).Err()
 }
 
 // Ping verifies connectivity.

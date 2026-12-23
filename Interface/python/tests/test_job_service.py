@@ -7,9 +7,9 @@ import json
 
 import pytest
 
-from app.core.errors import EnqueueError, JobNotFoundError
+from app.core.errors import EnqueueError, IdempotencyConflict, JobNotFoundError
 from app.schemas.jobs import CreateJobRequest, InputFile
-from app.services.job_service import JobService
+from app.services.job_service import Admission, JobService
 
 
 class FakeS3:
@@ -30,23 +30,38 @@ class FakeQueue:
         self.bodies: list[str] = []
         self.groups: list[str] = []
         self._fail = fail
+        self.confirmed = True
+        self.ids: list[str] = []
 
-    def enqueue(self, body: str, message_group_id: str) -> None:
+    def enqueue(self, body: str, message_group_id: str, job_id: str) -> bool:
         if self._fail:
             raise RuntimeError("sqs down")
         self.bodies.append(body)
         self.groups.append(message_group_id)
+        self.ids.append(job_id)
+        return self.confirmed
 
 
 class FakeStore:
     def __init__(self) -> None:
         self.values: dict[str, str] = {}
+        self.job: Admission | None = None
+        self.finished = False
 
     async def get(self, key: str) -> str | None:
         return self.values.get(key)
 
-    async def set(self, key: str, value: str, ttl_sec: int) -> None:
-        self.values[key] = value
+    async def reserve(self, job: Admission) -> str:
+        if job.request_key and self.job and self.job.request_key == job.request_key:
+            return self.job.replay
+        self.job = job
+        self.values[job.job_id] = job.status
+        return ""
+
+    async def finish(self, job: Admission, failure: str) -> None:
+        self.finished = True
+        if failure:
+            self.values[job.job_id] = failure
 
 
 def make_service(
@@ -80,10 +95,12 @@ def test_create_job_builds_contract_message() -> None:
     assert len(result.upload_urls) == 2
     assert all(upload.method == "PUT" for upload in result.upload_urls)
 
-    assert len(queue.bodies) == 1
-    assert queue.groups == ["request"]
-
-    message = json.loads(queue.bodies[0])
+    assert queue.bodies == []
+    assert store.job
+    pending = json.loads(store.job.pending)
+    assert pending["group_id"] == "request"
+    assert pending["upload_until"] > 0
+    message = json.loads(pending["body"])
     assert message["mode"] == "execute"
     assert message["job_id"] == result.job_id
     assert message["task"] == {"name": "wordcount", "arguments": ["--verbose"], "timeout_sec": 20}
@@ -100,10 +117,32 @@ def test_create_job_builds_contract_message() -> None:
 
 
 def test_create_job_queue_failure_raises_domain_error() -> None:
-    service, _, _ = make_service(queue=FakeQueue(fail=True))
+    service, _, store = make_service(queue=FakeQueue(fail=True))
 
     with pytest.raises(EnqueueError):
         asyncio.run(service.create_job(CreateJobRequest(task_name="wordcount")))
+
+    assert store.job and store.finished
+    assert json.loads(store.values[store.job.job_id])["status"] == "failed"
+
+
+def test_duplicate_request_only_publishes_once() -> None:
+    service, queue, store = make_service()
+    request = CreateJobRequest(task_name="wordcount")
+    result = asyncio.run(service.create_job(request, "test"))
+    assert asyncio.run(service.create_job(request, "test")) == result
+    with pytest.raises(IdempotencyConflict):
+        asyncio.run(service.create_job(CreateJobRequest(task_name="checksum"), "test"))
+    assert queue.ids == [result.job_id]
+    assert store.finished
+
+
+def test_unconfirmed_send_keeps_dispatch() -> None:
+    service, queue, store = make_service()
+    queue.confirmed = False
+    result = asyncio.run(service.create_job(CreateJobRequest(task_name="wordcount")))
+    assert store.job and store.job.job_id == result.job_id and store.job.pending
+    assert not store.finished
 
 
 def test_get_job_not_found() -> None:

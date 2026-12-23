@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import boto3
 from botocore.config import Config as BotoConfig
+from botocore.exceptions import BotoCoreError, ClientError
 
 
 class SQSRepository:
@@ -18,13 +19,22 @@ class SQSRepository:
             config=BotoConfig(connect_timeout=2, read_timeout=2, retries={"total_max_attempts": 2}),
         )
 
-    def enqueue(self, body: str, message_group_id: str) -> None:
-        # 중복 제거는 큐의 ContentBasedDeduplication 설정에 위임한다
-        self._client.send_message(
-            QueueUrl=self._queue_url,
-            MessageBody=body,
-            MessageGroupId=message_group_id,
-        )
+    def enqueue(self, body: str, message_group_id: str, job_id: str) -> bool:
+        try:
+            self._client.send_message(
+                QueueUrl=self._queue_url,
+                MessageBody=body,
+                MessageGroupId=message_group_id,
+                MessageDeduplicationId=job_id,
+            )
+        except ClientError as exc:
+            status = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode", 0)
+            if 400 <= status < 500 and status not in (408, 429):
+                raise
+            return False
+        except BotoCoreError:
+            return False
+        return True
 
     def ping(self) -> None:
         self._client.get_queue_attributes(QueueUrl=self._queue_url, AttributeNames=["QueueArn"])

@@ -106,19 +106,33 @@ func (h *JobsHandler) Create(c *gin.Context) {
 		timeoutSec = int(*dto.TimeoutSec)
 	}
 
+	var requestKey string
+	if keys := c.Request.Header.Values("Idempotency-Key"); len(keys) > 0 {
+		id, err := uuid.Parse(keys[0])
+		if len(keys) != 1 || err != nil || id.Version() != 4 || id.Variant() != uuid.RFC4122 || !strings.EqualFold(id.String(), keys[0]) {
+			response.Error(c, http.StatusBadRequest, "invalid_request", "Idempotency-Key must be a UUID v4")
+			return
+		}
+		requestKey = id.String()
+	}
 	result, err := h.jobs.CreateJob(c.Request.Context(), service.CreateJobInput{
+		RequestKey: requestKey,
 		TaskName:   dto.TaskName,
 		Arguments:  arguments,
 		InputFiles: filenames,
 		TimeoutSec: timeoutSec,
 	})
+	if errors.Is(err, service.ErrConflict) {
+		response.Error(c, http.StatusConflict, "idempotency_conflict", err.Error())
+		return
+	}
 	if err != nil {
 		slog.Error("create job failed", "error", err)
 		response.Error(c, http.StatusInternalServerError, "create_failed", "cannot enqueue job")
 		return
 	}
 
-	slog.Info("job enqueued", "job_id", result.JobID, "task_name", dto.TaskName, "inputs", len(filenames))
+	slog.Info("job accepted", "job_id", result.JobID, "task_name", dto.TaskName, "inputs", len(filenames))
 	response.Success(c, http.StatusAccepted, result)
 }
 

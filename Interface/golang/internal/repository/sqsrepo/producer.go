@@ -3,7 +3,9 @@ package sqsrepo
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"log/slog"
 	"time"
 
 	awssdk "github.com/aws/aws-sdk-go-v2/aws"
@@ -27,20 +29,28 @@ func New(client *sqs.Client, queueURL string) *Producer {
 }
 
 // Enqueue publishes the message body with the given FIFO message group.
-// Deduplication relies on the queue's ContentBasedDeduplication setting.
-func (p *Producer) Enqueue(ctx context.Context, body, messageGroupID string) error {
+// A lost reply leaves the outbox intact. Recovery uses the same FIFO deduplication ID.
+func (p *Producer) Enqueue(ctx context.Context, body, messageGroupID, jobID string) (bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, operationTimeout)
 	defer cancel()
 
 	_, err := p.client.SendMessage(ctx, &sqs.SendMessageInput{
-		QueueUrl:       awssdk.String(p.queueURL),
-		MessageBody:    awssdk.String(body),
-		MessageGroupId: awssdk.String(messageGroupID),
+		QueueUrl:               awssdk.String(p.queueURL),
+		MessageBody:            awssdk.String(body),
+		MessageGroupId:         awssdk.String(messageGroupID),
+		MessageDeduplicationId: awssdk.String(jobID),
 	})
 	if err != nil {
-		return fmt.Errorf("send message: %w", err)
+		var response interface{ HTTPStatusCode() int }
+		if errors.As(err, &response) {
+			if status := response.HTTPStatusCode(); status >= 400 && status < 500 && status != 408 && status != 429 {
+				return false, fmt.Errorf("send message: %w", err)
+			}
+		}
+		slog.Warn("queue delivery unconfirmed", "job_id", jobID)
+		return false, nil
 	}
-	return nil
+	return true, nil
 }
 
 // Ping verifies the queue is reachable.

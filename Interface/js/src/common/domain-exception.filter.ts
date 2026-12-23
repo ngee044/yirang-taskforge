@@ -2,7 +2,12 @@ import { ArgumentsHost, Catch, ExceptionFilter, HttpException, Logger } from '@n
 import { Response } from 'express';
 
 import { errorEnvelope } from './envelope';
-import { CatalogNotFoundError, DomainError, JobNotFoundError } from './domain-errors';
+import {
+  CatalogNotFoundError,
+  DomainError,
+  IdempotencyConflict,
+  JobNotFoundError,
+} from './domain-errors';
 
 // 도메인/인프라 예외 → HTTP envelope 변환 경계.
 // 스택 트레이스 등 내부 정보는 응답에 노출하지 않는다.
@@ -15,6 +20,11 @@ export class DomainExceptionFilter implements ExceptionFilter {
 
     if (exception instanceof JobNotFoundError || exception instanceof CatalogNotFoundError) {
       response.status(404).json(errorEnvelope(exception.code, exception.message));
+      return;
+    }
+
+    if (exception instanceof IdempotencyConflict) {
+      response.status(409).json(errorEnvelope(exception.code, exception.message));
       return;
     }
 

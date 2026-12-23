@@ -21,5 +21,9 @@ class CatalogNotFoundError(AppError):
     code = "catalog_not_found"
 
 
+class IdempotencyConflict(AppError):
+    code = "idempotency_conflict"
+
+
 class EnqueueError(AppError):
     code = "create_failed"

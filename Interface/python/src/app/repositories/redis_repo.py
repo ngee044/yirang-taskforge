@@ -6,10 +6,45 @@ import asyncio
 
 import redis.asyncio as redis
 
+from app.services.job_service import Admission
+
 # socket_timeout만으로는 유계가 보장되지 않는다. 연결은 수립되나 응답하지 않는 서버에서는
 # redis-py의 내부 재시도가 겹쳐 설정값의 수 배까지 지연되는 것이 실측되었으므로,
 # 호출 단위 데드라인을 표준 라이브러리로 강제한다 (NFR-REL-02).
 _OPERATION_TIMEOUT_SEC = 2.0
+
+
+_RESERVE = """
+if KEYS[4] then
+    local prior = redis.call('GET', KEYS[4])
+    if prior then return prior end
+end
+if redis.call('EXISTS', KEYS[1]) == 1 then return redis.error_reply('job id collision') end
+redis.call('ZADD', KEYS[3], ARGV[4], KEYS[1])
+redis.call('SET', KEYS[2], ARGV[3])
+redis.call('SET', KEYS[1], ARGV[1])
+if tonumber(ARGV[2]) > 0 then redis.call('EXPIRE', KEYS[1], ARGV[2]) end
+if KEYS[4] then
+    redis.call('SET', KEYS[4], ARGV[5], 'EX', tonumber(ARGV[2]) > 0 and ARGV[2] or 86400)
+end
+return ''
+"""
+_FINISH = """
+if redis.call('GET', KEYS[2]) ~= ARGV[1] then return 0 end
+if ARGV[3] ~= '' and redis.call('GET', KEYS[1]) == ARGV[2] then
+    redis.call('SET', KEYS[1], ARGV[3], 'KEEPTTL')
+    if KEYS[4] and redis.call('GET', KEYS[4]) == ARGV[4] then redis.call('DEL', KEYS[4]) end
+end
+redis.call('DEL', KEYS[2])
+return redis.call('ZREM', KEYS[3], KEYS[1])
+"""
+
+
+def _keys(job: Admission) -> list[str]:
+    keys = [job.job_id, f"taskforge:pending:{job.job_id}", "taskforge:dispatch"]
+    if job.request_key:
+        keys.append(f"taskforge:request:{job.request_key}")
+    return keys
 
 
 class RedisRepository:
@@ -28,9 +63,17 @@ class RedisRepository:
         async with asyncio.timeout(_OPERATION_TIMEOUT_SEC):
             return await self._client.get(key)
 
-    async def set(self, key: str, value: str, ttl_sec: int) -> None:
+    async def reserve(self, job: Admission) -> str:
+        keys = _keys(job)
         async with asyncio.timeout(_OPERATION_TIMEOUT_SEC):
-            await self._client.set(key, value, ex=ttl_sec if ttl_sec > 0 else None)
+            return await self._client.eval(
+                _RESERVE, len(keys), *keys, job.status, job.ttl, job.pending, job.due_ms, job.replay
+            )
+
+    async def finish(self, job: Admission, failure: str) -> None:
+        keys = _keys(job)
+        async with asyncio.timeout(_OPERATION_TIMEOUT_SEC):
+            await self._client.eval(_FINISH, len(keys), *keys, job.pending, job.status, failure, job.replay)
 
     async def ping(self) -> None:
         async with asyncio.timeout(_OPERATION_TIMEOUT_SEC):

@@ -13,7 +13,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from app.api.envelope import failure
 from app.api.routes import router
 from app.core.config import get_settings
-from app.core.errors import AppError, CatalogNotFoundError, EnqueueError, JobNotFoundError
+from app.core.errors import AppError, CatalogNotFoundError, EnqueueError, IdempotencyConflict, JobNotFoundError
 from app.repositories.redis_repo import RedisRepository
 from app.repositories.s3_repo import S3Repository
 from app.repositories.sqs_repo import SQSRepository
@@ -110,6 +110,10 @@ def create_app() -> FastAPI:
     @app.exception_handler(CatalogNotFoundError)
     async def catalog_not_found(_: Request, exc: CatalogNotFoundError):
         return failure(exc.code, exc.message, status_code=404)
+
+    @app.exception_handler(IdempotencyConflict)
+    async def idempotency_conflict(_: Request, exc: IdempotencyConflict):
+        return failure(exc.code, exc.message, status_code=409)
 
     @app.exception_handler(EnqueueError)
     async def enqueue_failed(_: Request, exc: EnqueueError):

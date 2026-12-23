@@ -5,6 +5,45 @@ import Redis from 'ioredis';
 import { AppConfig } from '../config/configuration';
 import { REDIS_COMMAND_TIMEOUT_MS } from './timeouts';
 
+export interface Admission {
+  jobId: string;
+  status: string;
+  pending: string;
+  ttl: number;
+  dueMs: number;
+  requestKey: string;
+  replay: string;
+}
+
+const RESERVE = `
+if KEYS[4] then
+    local prior = redis.call('GET', KEYS[4])
+    if prior then return prior end
+end
+if redis.call('EXISTS', KEYS[1]) == 1 then return redis.error_reply('job id collision') end
+redis.call('ZADD', KEYS[3], ARGV[4], KEYS[1])
+redis.call('SET', KEYS[2], ARGV[3])
+redis.call('SET', KEYS[1], ARGV[1])
+if tonumber(ARGV[2]) > 0 then redis.call('EXPIRE', KEYS[1], ARGV[2]) end
+if KEYS[4] then
+    redis.call('SET', KEYS[4], ARGV[5], 'EX', tonumber(ARGV[2]) > 0 and ARGV[2] or 86400)
+end
+return ''`;
+const FINISH = `
+if redis.call('GET', KEYS[2]) ~= ARGV[1] then return 0 end
+if ARGV[3] ~= '' and redis.call('GET', KEYS[1]) == ARGV[2] then
+    redis.call('SET', KEYS[1], ARGV[3], 'KEEPTTL')
+    if KEYS[4] and redis.call('GET', KEYS[4]) == ARGV[4] then redis.call('DEL', KEYS[4]) end
+end
+redis.call('DEL', KEYS[2])
+return redis.call('ZREM', KEYS[3], KEYS[1])`;
+
+function keys(job: Admission): string[] {
+  const names = [job.jobId, `taskforge:pending:${job.jobId}`, 'taskforge:dispatch'];
+  if (job.requestKey) names.push(`taskforge:request:${job.requestKey}`);
+  return names;
+}
+
 // Redis 상태 조회/기록 어댑터.
 @Injectable()
 export class RedisService implements OnApplicationShutdown {
@@ -33,12 +72,33 @@ export class RedisService implements OnApplicationShutdown {
     return this.client.get(key);
   }
 
-  async set(key: string, value: string, ttlSec: number): Promise<void> {
-    if (ttlSec > 0) {
-      await this.client.set(key, value, 'EX', ttlSec);
-    } else {
-      await this.client.set(key, value);
-    }
+  async reserve(job: Admission): Promise<string> {
+    const names = keys(job);
+    const prior = await this.client.eval(
+      RESERVE,
+      names.length,
+      ...names,
+      job.status,
+      job.ttl,
+      job.pending,
+      job.dueMs,
+      job.replay,
+    );
+    if (typeof prior !== 'string') throw new Error('invalid reservation result');
+    return prior;
+  }
+
+  async finish(job: Admission, failure: string): Promise<void> {
+    const names = keys(job);
+    await this.client.eval(
+      FINISH,
+      names.length,
+      ...names,
+      job.pending,
+      job.status,
+      failure,
+      job.replay,
+    );
   }
 
   async ping(): Promise<void> {

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import time
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
@@ -13,7 +14,7 @@ import anyio.to_thread
 from fastapi import APIRouter, Path, Request
 from fastapi.responses import JSONResponse
 
-from app.api.envelope import success
+from app.api.envelope import failure, success
 from app.schemas.jobs import CreateJobRequest
 from app.services.job_service import JobService
 
@@ -33,7 +34,13 @@ def _service(request: Request) -> JobService:
 
 @router.post("/api/v1/jobs", status_code=202)
 async def create_job(request: Request, body: CreateJobRequest) -> JSONResponse:
-    result = await _service(request).create_job(body)
+    keys = request.headers.getlist("idempotency-key")
+    key = keys[0].lower() if keys else ""
+    if keys and (
+        len(keys) != 1 or not re.fullmatch(r"[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}", key)
+    ):
+        return failure("invalid_request", "Idempotency-Key must be a UUID v4", status_code=422)
+    result = await _service(request).create_job(body, key)
     return success(result.model_dump(), status_code=202)
 
 

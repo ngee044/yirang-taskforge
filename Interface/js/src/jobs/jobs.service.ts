@@ -2,9 +2,14 @@ import { Inject, Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { v4 as uuidv4 } from 'uuid';
 
-import { CatalogNotFoundError, EnqueueError, JobNotFoundError } from '../common/domain-errors';
+import {
+  CatalogNotFoundError,
+  EnqueueError,
+  IdempotencyConflict,
+  JobNotFoundError,
+} from '../common/domain-errors';
 import { AppConfig } from '../config/configuration';
-import { RedisService } from '../infra/redis.service';
+import { Admission, RedisService } from '../infra/redis.service';
 import { S3Service } from '../infra/s3.service';
 import { SqsService } from '../infra/sqs.service';
 import { CreateJobDto } from './dto/create-job.dto';
@@ -38,20 +43,24 @@ interface QueueMessage {
 export class JobsService {
   private readonly logger = new Logger(JobsService.name);
   private readonly statusTtlSec: number;
+  private readonly presignTtlSec: number;
   private readonly messageGroupId: string;
 
   constructor(
     @Inject(S3Service) private readonly s3: Pick<S3Service, 'bucket' | 'presignPut'>,
     @Inject(SqsService) private readonly sqs: Pick<SqsService, 'enqueue'>,
-    @Inject(RedisService) private readonly redis: Pick<RedisService, 'get' | 'set'>,
+    @Inject(RedisService) private readonly redis: Pick<RedisService, 'get' | 'reserve' | 'finish'>,
     config: ConfigService<AppConfig, true>,
   ) {
+    this.presignTtlSec = config.get('s3PresignTtlSec', { infer: true });
     this.statusTtlSec = config.get('redisTtlSec', { infer: true });
     this.messageGroupId = config.get('sqsMessageGroupId', { infer: true });
   }
 
-  async createJob(dto: CreateJobDto): Promise<CreateJobResult> {
+  async createJob(dto: CreateJobDto, requestKey = ''): Promise<CreateJobResult> {
     const jobId = uuidv4();
+    const started = Date.now();
+    const seconds = Math.floor(started / 1000);
     const now = utcNow();
 
     const inputFiles = dto.input_files ?? [];
@@ -65,17 +74,13 @@ export class JobsService {
     }
 
     // 계약 #2: queued 상태를 SQS 발행 이전에 기록해 워커의 running 갱신을 덮어쓰지 않게 한다
-    await this.redis.set(
-      jobId,
-      JSON.stringify({
-        job_id: jobId,
-        task_name: dto.task_name,
-        status: 'queued',
-        enqueued_at: now,
-        updated_at: now,
-      }),
-      this.statusTtlSec,
-    );
+    const status = {
+      job_id: jobId,
+      task_name: dto.task_name,
+      status: 'queued',
+      enqueued_at: now,
+      updated_at: now,
+    };
 
     const message: QueueMessage = {
       job_id: jobId,
@@ -91,15 +96,72 @@ export class JobsService {
       enqueued_at: now,
     };
 
-    try {
-      await this.sqs.enqueue(JSON.stringify(message), this.messageGroupId);
-    } catch (error) {
-      throw new EnqueueError(`cannot enqueue job: ${String(error)}`);
+    const result = { job_id: jobId, upload_urls: uploadUrls };
+    const body = JSON.stringify(message);
+    const identity = {
+      task_name: dto.task_name,
+      arguments: dto.arguments ?? [],
+      filenames: inputFiles.map((file) => file.filename),
+      timeout_sec: dto.timeout_sec ?? 0,
+    };
+    const minTtl = 120 + (downloads.length ? this.presignTtlSec : 0);
+    const job: Admission = {
+      jobId,
+      status: JSON.stringify(status),
+      pending: JSON.stringify({
+        body,
+        group_id: this.messageGroupId,
+        upload_until: downloads.length ? seconds + this.presignTtlSec : 0,
+        publish_until: downloads.length ? 0 : seconds + 120,
+      }),
+      ttl: this.statusTtlSec ? Math.max(this.statusTtlSec, minTtl) : 0,
+      dueMs: started + (downloads.length ? 0 : 20000),
+      requestKey,
+      replay: requestKey ? JSON.stringify({ ...identity, result }) : '',
+    };
+    const prior = await this.redis.reserve(job);
+    if (prior) {
+      const previous = JSON.parse(prior) as typeof identity & { result: CreateJobResult };
+      if (
+        previous.task_name !== identity.task_name ||
+        previous.timeout_sec !== identity.timeout_sec ||
+        JSON.stringify(previous.arguments) !== JSON.stringify(identity.arguments) ||
+        JSON.stringify(previous.filenames) !== JSON.stringify(identity.filenames)
+      ) {
+        throw new IdempotencyConflict();
+      }
+      return previous.result;
     }
 
-    this.logger.log(`job enqueued: ${jobId} task=${dto.task_name} inputs=${inputFiles.length}`);
+    if (!downloads.length) {
+      let confirmed: boolean;
+      try {
+        confirmed = await this.sqs.enqueue(body, this.messageGroupId, jobId);
+      } catch {
+        await this.finish(
+          job,
+          JSON.stringify({
+            ...status,
+            status: 'failed',
+            failure_reason: 'queue rejected request',
+            updated_at: utcNow(),
+          }),
+        );
+        throw new EnqueueError('queue rejected request');
+      }
+      if (confirmed) await this.finish(job, '');
+      else this.logger.warn(`queue delivery unconfirmed [job_id=${jobId}]`);
+    }
+    this.logger.log(`job accepted: ${jobId} task=${dto.task_name} inputs=${inputFiles.length}`);
+    return result;
+  }
 
-    return { job_id: jobId, upload_urls: uploadUrls };
+  private async finish(job: Admission, failure: string): Promise<void> {
+    try {
+      await this.redis.finish(job, failure);
+    } catch {
+      this.logger.warn(`dispatch confirmation deferred [job_id=${job.jobId}]`);
+    }
   }
 
   async getJob(jobId: string): Promise<unknown> {

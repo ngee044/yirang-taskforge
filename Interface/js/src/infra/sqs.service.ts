@@ -1,6 +1,11 @@
 import { Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { GetQueueAttributesCommand, SendMessageCommand, SQSClient } from '@aws-sdk/client-sqs';
+import {
+  GetQueueAttributesCommand,
+  SendMessageCommand,
+  SQSClient,
+  SQSServiceException,
+} from '@aws-sdk/client-sqs';
 import { NodeHttpHandler } from '@smithy/node-http-handler';
 
 import { AppConfig } from '../config/configuration';
@@ -10,7 +15,7 @@ import {
   AWS_REQUEST_TIMEOUT_MS,
 } from './timeouts';
 
-// SQS FIFO 발행 어댑터. 중복 제거는 큐의 ContentBasedDeduplication에 위임한다.
+// SQS FIFO 발행 어댑터. 복구 발행도 같은 작업 ID로 중복을 제거합니다.
 @Injectable()
 export class SqsService {
   private readonly client: SQSClient;
@@ -33,15 +38,25 @@ export class SqsService {
     });
   }
 
-  async enqueue(body: string, messageGroupId: string): Promise<void> {
-    await this.client.send(
-      new SendMessageCommand({
-        QueueUrl: this.queueUrl,
-        MessageBody: body,
-        MessageGroupId: messageGroupId,
-      }),
-      { abortSignal: AbortSignal.timeout(AWS_OPERATION_TIMEOUT_MS) },
-    );
+  async enqueue(body: string, messageGroupId: string, jobId: string): Promise<boolean> {
+    try {
+      await this.client.send(
+        new SendMessageCommand({
+          QueueUrl: this.queueUrl,
+          MessageBody: body,
+          MessageGroupId: messageGroupId,
+          MessageDeduplicationId: jobId,
+        }),
+        { abortSignal: AbortSignal.timeout(AWS_OPERATION_TIMEOUT_MS) },
+      );
+      return true;
+    } catch (error) {
+      const status =
+        error instanceof SQSServiceException ? error.$metadata.httpStatusCode : undefined;
+      if (status !== undefined && status >= 400 && status < 500 && status !== 408 && status !== 429)
+        throw error;
+      return false;
+    }
   }
 
   async ping(): Promise<void> {

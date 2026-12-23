@@ -22,7 +22,9 @@ services:
   redis:
     image: redis:7-alpine
     container_name: taskforge-redis
-    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    command: ["redis-server", "--save", "", "--appendonly", "yes", "--appendfsync", "everysec"]
+    volumes:
+      - taskforge-redis:/data
     ports:
       - "6379:6379"
     healthcheck:
@@ -162,6 +164,7 @@ services:
       - taskforge-network
 
 volumes:
+  taskforge-redis:
   taskforge-dlq:
 
 networks:
