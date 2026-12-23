@@ -7,7 +7,9 @@ set(CMAKE_CXX_STANDARD_REQUIRED TRUE)
 project(${PROGRAM_NAME} VERSION 1.0.0.0)
 
 set(HEADER_FILES
+	CompletionStore.h
 	Configurations.h
+	JobState.h
 	MessageValidation.h
 	TaskDLQ.h
 	TaskExecutor.h
@@ -15,7 +17,9 @@ set(HEADER_FILES
 )
 
 set(SOURCE_FILES
+	CompletionStore.cpp
 	Configurations.cpp
+	JobState.cpp
 	MessageValidation.cpp
 	TaskDLQ.cpp
 	TaskExecutor.cpp

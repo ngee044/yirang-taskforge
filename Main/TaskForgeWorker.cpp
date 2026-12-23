@@ -1,5 +1,6 @@
 #include "TaskForgeWorker.h"
 
+#include "CompletionStore.h"
 #include "Job.h"
 #include "JobPriorities.h"
 #include "Logger.h"
@@ -106,21 +107,6 @@ namespace
 		return fields;
 	}
 
-	auto current_utc_timestamp(void) -> std::string
-	{
-		auto now = std::chrono::system_clock::now();
-		auto now_time = std::chrono::system_clock::to_time_t(now);
-
-		std::tm utc_tm{};
-		gmtime_r(&now_time, &utc_tm);
-
-		char buffer[32];
-		std::strftime(buffer, sizeof(buffer), "%Y-%m-%dT%H:%M:%SZ", &utc_tm);
-
-		return buffer;
-	}
-
-	// 같은 작업의 이전 시도가 남긴 파일을 재사용하거나 다른 시도의 파일을 삭제하지 않습니다.
 	struct TempDirGuard
 	{
 		std::filesystem::path root;
@@ -169,7 +155,7 @@ TaskForgeWorker::TaskForgeWorker(std::shared_ptr<Configurations> configurations)
 	, thread_pool_(nullptr)
 	, redis_client_(nullptr)
 	, s3_client_(nullptr)
-	, s3_download_client_(nullptr)
+	, s3_object_client_(nullptr)
 	, sqs_consumer_(nullptr)
 	, sqs_publisher_(nullptr)
 	, task_executor_(nullptr)
@@ -248,7 +234,7 @@ auto TaskForgeWorker::stop(void) -> void
 	}
 
 	sqs_publisher_.reset();
-	s3_download_client_.reset();
+	s3_object_client_.reset();
 	s3_client_.reset();
 	redis_client_.reset();
 
@@ -339,7 +325,7 @@ auto TaskForgeWorker::upload_task_catalog(void) -> std::expected<void, std::stri
 
 	boost::json::object document;
 	document["tasks"] = catalog;
-	document["updated_at"] = current_utc_timestamp();
+	document["updated_at"] = JobState::timestamp();
 
 	if (!redis_client_->set(MessageValidation::task_catalog_key, boost::json::serialize(document)))
 	{
@@ -381,13 +367,13 @@ auto TaskForgeWorker::connect_aws_service(void) -> std::expected<void, std::stri
 	{
 		Aws::Auth::AWSCredentials credentials(configurations_->aws_access_key().c_str(), configurations_->aws_secret_key().c_str());
 		s3_client_ = std::make_unique<AWSService::AWSS3Client>(credentials.GetAWSAccessKeyId(), credentials.GetAWSSecretKey(), config, use_virtual_addressing);
-		s3_download_client_ = std::make_unique<Aws::S3::S3Client>(credentials, nullptr, download_config);
+		s3_object_client_ = std::make_unique<Aws::S3::S3Client>(credentials, nullptr, download_config);
 		sqs_publisher_ = std::make_unique<AWSService::AWSSQSPublisher>(configurations_->aws_access_key(), configurations_->aws_secret_key(), config);
 	}
 	else
 	{
 		s3_client_ = std::make_unique<AWSService::AWSS3Client>(config, use_virtual_addressing);
-		s3_download_client_ = std::make_unique<Aws::S3::S3Client>(download_config);
+		s3_object_client_ = std::make_unique<Aws::S3::S3Client>(download_config);
 		sqs_publisher_ = std::make_unique<AWSService::AWSSQSPublisher>(config);
 	}
 
@@ -507,12 +493,13 @@ auto TaskForgeWorker::handle_message(const std::string& message_body) -> std::ex
 
 	// 스키마 오류로 failed를 기록하기 전에도 이미 종결된 작업을 보호합니다.
 	std::string job_id = message.at("job_id").as_string().c_str();
-	auto terminal = is_terminal_status(job_id);
+	JobState state(*redis_client_, *configurations_, job_id);
+	auto terminal = state.load();
 	if (!terminal)
 	{
 		return std::unexpected(terminal.error());
 	}
-	if (terminal.value())
+	if (*terminal == "done" || *terminal == "failed")
 	{
 		Logger::handle().write(LogTypes::Information, std::format("job [{}] already terminal: skipping redelivery", job_id));
 
@@ -520,17 +507,30 @@ auto TaskForgeWorker::handle_message(const std::string& message_body) -> std::ex
 	}
 	if (!validated)
 	{
-		return fail_without_retry(job_id, message, validated.error());
+		return fail_without_retry(state, message, validated.error());
 	}
 
-	return process_job(job_id, message, message_body);
+	return process_job(state, message, message_body);
 }
 
-auto TaskForgeWorker::process_job(const std::string& job_id, const boost::json::object& message, const std::string& message_body) -> std::expected<void, std::string>
+auto TaskForgeWorker::process_job(JobState& state, const boost::json::object& message, const std::string& message_body) -> std::expected<void, std::string>
 {
+	const auto& job_id = state.id();
 	const auto& task = message.at("task").as_object();
 	std::string task_name = task.at("name").as_string().c_str();
 	auto chrono_begin = Logger::handle().chrono_start();
+
+	CompletionStore receipts(*s3_object_client_, configurations_->s3_bucket());
+	auto prior = receipts.find(job_id, message);
+	if (!prior)
+	{
+		return std::unexpected(prior.error());
+	}
+	if (prior->has_value())
+	{
+		Logger::handle().write(LogTypes::Information, std::format("job [{}] restoring completion from S3", job_id));
+		return complete_job(state, prior->value());
+	}
 
 	auto definition = task_executor_->find_task(task_name);
 	if (definition == std::nullopt)
@@ -538,10 +538,10 @@ auto TaskForgeWorker::process_job(const std::string& job_id, const boost::json::
 		// 화이트리스트 확인 전에 running을 기록하면 결정적 실패에도 상태가 오락가락한다.
 		// 미등록은 재시도해도 결과가 바뀌지 않는 결정적 실패이므로 DLQ 재발행 경로를 타지 않는다 —
 		// 그 경로의 백오프 대기는 소비 핸들러 안에서 일어나 워커 전체를 멈춘다 (FR-WRK-03)
-		return fail_without_retry(job_id, message, std::format("task [{}] is not registered in the whitelist", task_name));
+		return fail_without_retry(state, message, std::format("task [{}] is not registered in the whitelist", task_name));
 	}
 
-	auto running_saved = set_job_status(job_id, "running", contract_fields(message));
+	auto running_saved = state.save("running", contract_fields(message));
 	if (!running_saved)
 	{
 		return std::unexpected(running_saved.error());
@@ -551,13 +551,13 @@ auto TaskForgeWorker::process_job(const std::string& job_id, const boost::json::
 	auto prepared = temp_dir.prepare(job_id);
 	if (!prepared)
 	{
-		return handle_processing_failure(job_id, message_body, prepared.error());
+		return handle_processing_failure(state, message_body, prepared.error());
 	}
 
-	auto downloaded = download_inputs(message, temp_dir.inputs());
+	auto downloaded = download_inputs(state, message, temp_dir.inputs());
 	if (!downloaded)
 	{
-		return handle_processing_failure(job_id, message_body, downloaded.error());
+		return handle_processing_failure(state, message_body, downloaded.error());
 	}
 
 	std::vector<std::string> arguments;
@@ -571,47 +571,92 @@ auto TaskForgeWorker::process_job(const std::string& job_id, const boost::json::
 
 	auto timeout_sec = task.contains("timeout_sec") ? task.at("timeout_sec").as_int64() : 0;
 
-	auto executed = task_executor_->execute(definition.value(), arguments, temp_dir.inputs(), temp_dir.outputs(), temp_dir.stdout_log(), timeout_sec);
+	if (!running_.load())
+	{
+		return std::unexpected("worker is stopping before task execution");
+	}
+	auto lease = state.refresh(true);
+	if (!lease)
+	{
+		return lease;
+	}
+	auto executed = task_executor_->execute(definition.value(), arguments, temp_dir.inputs(), temp_dir.outputs(), temp_dir.stdout_log(), timeout_sec, job_id);
 	if (!executed)
 	{
-		return handle_processing_failure(job_id, message_body, executed.error());
+		return handle_processing_failure(state, message_body, executed.error());
 	}
 
 	if (executed.value().exit_code != 0)
 	{
-		return handle_processing_failure(job_id, message_body,
+		return handle_processing_failure(state, message_body,
 										 std::format("task [{}] exited with code {}: {}", task_name, executed.value().exit_code, executed.value().stdout_tail));
 	}
 
 	std::string output_prefix = message.at("output_prefix").as_string().c_str();
 
-	auto uploaded = upload_outputs(output_prefix, temp_dir.outputs());
+	auto uploaded = upload_outputs(state, output_prefix, temp_dir.outputs());
 	if (!uploaded)
 	{
-		return handle_processing_failure(job_id, message_body, uploaded.error());
+		return handle_processing_failure(state, message_body, uploaded.error());
 	}
 
-	boost::json::object done_updates = contract_fields(message);
-	done_updates["exit_code"] = executed.value().exit_code;
-	done_updates["stdout_tail"] = executed.value().stdout_tail;
-	done_updates["result_download_url"] = uploaded.value();
-	// 재시도 끝에 성공한 경우 이전 실패 흔적이 남아 클라이언트가 성공을 실패로 오독한다 (계약 C-1)
-	done_updates["failure_reason"] = nullptr;
-	auto done_saved = set_job_status(job_id, "done", done_updates);
-	if (!done_saved)
+	// 서명 URL은 만료되므로 결과 파일 이름만 보존하고 복구할 때 다시 서명합니다.
+	boost::json::object receipt = contract_fields(message);
+	receipt["job_id"] = job_id;
+	receipt["output_prefix"] = output_prefix;
+	receipt["stdout_tail"] = executed->stdout_tail;
+	receipt["outputs"] = std::move(*uploaded);
+	auto recorded = receipts.record(receipt);
+	if (!recorded)
 	{
-		return std::unexpected(done_saved.error());
+		return std::unexpected(recorded.error());
 	}
-
-	// 성공으로 종결된 작업의 DLQ 항목을 정리하지 않으면 백로그 경보(FR-WRK-09)가 영구 오탐한다
-	task_dlq_->remove(job_id);
-
-	Logger::handle().write(LogTypes::Information, std::format("job [{}] done: task={}, outputs={}", job_id, task_name, uploaded.value().size()), chrono_begin);
-
-	return {};
+	auto completed = complete_job(state, receipt);
+	if (completed)
+	{
+		Logger::handle().write(LogTypes::Information, std::format("job [{}] done: task={}, outputs={}", job_id, task_name, receipt.at("outputs").as_array().size()),
+							   chrono_begin);
+	}
+	return completed;
 }
 
-auto TaskForgeWorker::download_inputs(const boost::json::object& message, const std::filesystem::path& inputs_dir) -> std::expected<void, std::string>
+auto TaskForgeWorker::complete_job(JobState& state, const boost::json::object& receipt) -> std::expected<void, std::string>
+{
+	boost::json::array results;
+	for (const auto& file : receipt.at("outputs").as_array())
+	{
+		auto key = std::format("{}{}", receipt.at("output_prefix").as_string().c_str(), file.as_string().c_str());
+		auto url
+			= s3_client_->generate_presigned_url(configurations_->s3_bucket().c_str(), key.c_str(), configurations_->presign_ttl_sec(), Aws::Http::HttpMethod::HTTP_GET);
+		if (!url)
+		{
+			return std::unexpected(std::format("cannot presign output [{}]: {}", state.id(), url.error()));
+		}
+		boost::json::object result;
+		result["filename"] = file;
+		result["download_url"] = url.value();
+		result["method"] = "GET";
+		results.push_back(std::move(result));
+	}
+	boost::json::object updates;
+	updates["task_name"] = receipt.at("task_name");
+	if (receipt.contains("enqueued_at"))
+	{
+		updates["enqueued_at"] = receipt.at("enqueued_at");
+	}
+	updates["exit_code"] = 0;
+	updates["stdout_tail"] = receipt.at("stdout_tail");
+	updates["result_download_url"] = std::move(results);
+	updates["failure_reason"] = nullptr;
+	auto saved = state.save("done", updates);
+	if (saved)
+	{
+		task_dlq_->remove(state.id());
+	}
+	return saved;
+}
+
+auto TaskForgeWorker::download_inputs(JobState& state, const boost::json::object& message, const std::filesystem::path& inputs_dir) -> std::expected<void, std::string>
 {
 	for (const auto& entry : message.at("download_s3").as_array())
 	{
@@ -631,7 +676,16 @@ auto TaskForgeWorker::download_inputs(const boost::json::object& message, const 
 		bool succeeded = false;
 		for (auto attempt = 1; attempt <= s3_download_attempts; attempt++)
 		{
-			auto downloaded = fetch_input(*s3_download_client_, bucket, object_key);
+			if (!running_.load())
+			{
+				return std::unexpected("worker is stopping before download");
+			}
+			auto lease = state.refresh();
+			if (!lease)
+			{
+				return lease;
+			}
+			auto downloaded = fetch_input(*s3_object_client_, bucket, object_key);
 			if (downloaded)
 			{
 				auto& body = downloaded->GetBody();
@@ -654,7 +708,11 @@ auto TaskForgeWorker::download_inputs(const boost::json::object& message, const 
 
 			last_error = downloaded.error();
 			Logger::handle().write(LogTypes::Warning, std::format("s3 download attempt {}/{} failed [{}]: {}", attempt, s3_download_attempts, object_key, last_error));
-			std::this_thread::sleep_for(backoff_with_jitter(attempt, download_base_delay_ms, download_max_delay_ms));
+			if (attempt < s3_download_attempts)
+			{
+				std::unique_lock lock(stop_mutex_);
+				stop_condition_.wait_for(lock, backoff_with_jitter(attempt, download_base_delay_ms, download_max_delay_ms), [this] { return !running_.load(); });
+			}
 		}
 
 		if (!succeeded)
@@ -666,7 +724,8 @@ auto TaskForgeWorker::download_inputs(const boost::json::object& message, const 
 	return {};
 }
 
-auto TaskForgeWorker::upload_outputs(const std::string& output_prefix, const std::filesystem::path& outputs_dir) -> std::expected<boost::json::array, std::string>
+auto TaskForgeWorker::upload_outputs(JobState& state, const std::string& output_prefix, const std::filesystem::path& outputs_dir)
+	-> std::expected<boost::json::array, std::string>
 {
 	boost::json::array results;
 
@@ -678,6 +737,11 @@ auto TaskForgeWorker::upload_outputs(const std::string& output_prefix, const std
 			continue;
 		}
 
+		auto lease = state.refresh();
+		if (!lease)
+		{
+			return std::unexpected(lease.error());
+		}
 		auto filename = entry.path().filename().string();
 		auto object_key = std::format("{}{}", output_prefix, filename);
 
@@ -688,18 +752,7 @@ auto TaskForgeWorker::upload_outputs(const std::string& output_prefix, const std
 			return std::unexpected(std::format("cannot upload output [{}]: {}", filename, uploaded.error()));
 		}
 
-		auto presigned = s3_client_->generate_presigned_url(Aws::String(configurations_->s3_bucket().c_str()), Aws::String(object_key.c_str()),
-															configurations_->presign_ttl_sec(), Aws::Http::HttpMethod::HTTP_GET);
-		if (!presigned)
-		{
-			return std::unexpected(std::format("cannot presign output [{}]: {}", filename, presigned.error()));
-		}
-
-		boost::json::object result;
-		result["filename"] = filename;
-		result["download_url"] = presigned.value();
-		result["method"] = "GET";
-		results.push_back(result);
+		results.emplace_back(filename);
 	}
 
 	if (error_code)
@@ -710,13 +763,14 @@ auto TaskForgeWorker::upload_outputs(const std::string& output_prefix, const std
 	return results;
 }
 
-auto TaskForgeWorker::fail_without_retry(const std::string& job_id, const boost::json::object& message, const std::string& reason) -> std::expected<void, std::string>
+auto TaskForgeWorker::fail_without_retry(JobState& state, const boost::json::object& message, const std::string& reason) -> std::expected<void, std::string>
 {
+	const auto& job_id = state.id();
 	Logger::handle().write(LogTypes::Error, std::format("job [{}] failed without retry: {}", job_id, reason));
 
 	boost::json::object updates = contract_fields(message);
 	updates["failure_reason"] = reason;
-	auto saved = set_job_status(job_id, "failed", updates);
+	auto saved = state.save("failed", updates);
 	if (!saved)
 	{
 		return std::unexpected(saved.error());
@@ -727,8 +781,9 @@ auto TaskForgeWorker::fail_without_retry(const std::string& job_id, const boost:
 	return {};
 }
 
-auto TaskForgeWorker::handle_processing_failure(const std::string& job_id, const std::string& message_body, const std::string& reason) -> std::expected<void, std::string>
+auto TaskForgeWorker::handle_processing_failure(JobState& state, const std::string& message_body, const std::string& reason) -> std::expected<void, std::string>
 {
+	const auto& job_id = state.id();
 	Logger::handle().write(LogTypes::Error, std::format("job [{}] failed: {}", job_id, reason));
 	boost::json::object republish;
 	try
@@ -754,7 +809,7 @@ auto TaskForgeWorker::handle_processing_failure(const std::string& job_id, const
 	{
 		Logger::handle().write(LogTypes::Error, std::format("cannot record dlq entry [{}]: {}", job_id, recorded.error()));
 
-		return fail_without_retry(job_id, republish, reason);
+		return fail_without_retry(state, republish, reason);
 	}
 
 	int try_count = recorded.value();
@@ -765,7 +820,7 @@ auto TaskForgeWorker::handle_processing_failure(const std::string& job_id, const
 		boost::json::object updates = contract_fields(republish);
 		updates["failure_reason"] = reason;
 		updates["retry_count"] = try_count;
-		auto saved = set_job_status(job_id, "failed", updates);
+		auto saved = state.save("failed", updates);
 		if (!saved)
 		{
 			return std::unexpected(saved.error());
@@ -782,12 +837,15 @@ auto TaskForgeWorker::handle_processing_failure(const std::string& job_id, const
 	auto backoff = backoff_with_jitter(try_count, retry_base_delay_ms, retry_max_delay_ms);
 	Logger::handle().write(LogTypes::Information,
 						   std::format("job [{}] retry backoff {}ms before requeue {}/{}", job_id, backoff.count(), try_count, configurations_->dlq_max_retry_count()));
-	std::this_thread::sleep_for(backoff);
+	{
+		std::unique_lock lock(stop_mutex_);
+		stop_condition_.wait_for(lock, backoff, [this] { return !running_.load(); });
+	}
 
 	boost::json::object updates = contract_fields(republish);
 	updates["failure_reason"] = reason;
 	updates["retry_count"] = try_count;
-	auto queued_saved = set_job_status(job_id, "queued", updates);
+	auto queued_saved = state.save("queued", updates);
 	if (!queued_saved)
 	{
 		return std::unexpected(queued_saved.error());
@@ -800,7 +858,7 @@ auto TaskForgeWorker::handle_processing_failure(const std::string& job_id, const
 		Logger::handle().write(LogTypes::Error, std::format("cannot republish job [{}] for retry: {}", job_id, republished.error()));
 
 		updates["failure_reason"] = std::format("{} (republish failed: {})", reason, republished.error());
-		auto saved = set_job_status(job_id, "failed", updates);
+		auto saved = state.save("failed", updates);
 		if (!saved)
 		{
 			return std::unexpected(saved.error());
@@ -812,105 +870,4 @@ auto TaskForgeWorker::handle_processing_failure(const std::string& job_id, const
 	Logger::handle().write(LogTypes::Information, std::format("job [{}] requeued for retry {}/{}", job_id, try_count, configurations_->dlq_max_retry_count()));
 
 	return {};
-}
-
-auto TaskForgeWorker::read_job_status(const std::string& job_id) -> std::expected<std::optional<std::string>, std::string>
-{
-	try
-	{
-		return redis_client_->get(job_id);
-	}
-	catch (const sw::redis::Error& error)
-	{
-		return std::unexpected(std::format("cannot read job status [{}]: {}", job_id, error.what()));
-	}
-}
-
-auto TaskForgeWorker::set_job_status(const std::string& job_id, const std::string& status, const boost::json::object& updates) -> std::expected<void, std::string>
-{
-	boost::json::object document;
-
-	// 기존 상태 JSON을 읽어 필드를 병합합니다 (없으면 새로 생성)
-	auto existing = read_job_status(job_id);
-	if (!existing)
-	{
-		return std::unexpected(existing.error());
-	}
-	if (existing.value().has_value())
-	{
-		try
-		{
-			auto parsed = boost::json::parse(existing.value().value());
-			if (parsed.is_object())
-			{
-				document = parsed.as_object();
-			}
-		}
-		catch (const std::exception&)
-		{
-			// 손상된 상태 값은 새로 생성합니다
-		}
-	}
-
-	document["job_id"] = job_id;
-	document["status"] = status;
-	for (const auto& update : updates)
-	{
-		// null은 "필드 제거" 의미로 사용한다 (터미널 전이 시 이전 결과 필드 정리)
-		if (update.value().is_null())
-		{
-			document.erase(update.key());
-
-			continue;
-		}
-
-		document[update.key()] = update.value();
-	}
-	document["updated_at"] = current_utc_timestamp();
-
-	try
-	{
-		redis_client_->set(job_id, boost::json::serialize(document), std::chrono::seconds(configurations_->redis_ttl_sec()));
-	}
-	catch (const sw::redis::Error& error)
-	{
-		return std::unexpected(std::format("cannot save job status [{}={}]: {}", job_id, status, error.what()));
-	}
-	return {};
-}
-
-auto TaskForgeWorker::is_terminal_status(const std::string& job_id) -> std::expected<bool, std::string>
-{
-	auto existing = read_job_status(job_id);
-	if (!existing)
-	{
-		return std::unexpected(existing.error());
-	}
-	if (!existing.value().has_value())
-	{
-		return false;
-	}
-
-	try
-	{
-		auto parsed = boost::json::parse(existing.value().value());
-		if (!parsed.is_object())
-		{
-			return false;
-		}
-
-		auto document = parsed.as_object();
-		if (!document.contains("status") || !document.at("status").is_string())
-		{
-			return false;
-		}
-
-		auto status = document.at("status").as_string();
-
-		return status == "done" || status == "failed";
-	}
-	catch (const std::exception&)
-	{
-		return false;
-	}
 }

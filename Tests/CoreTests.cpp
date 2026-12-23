@@ -172,7 +172,7 @@ namespace
 		auto script = directory.path() / "task.sh";
 		std::ofstream(script) << "#!/bin/sh\n"
 								 "case \"$3\" in\n"
-								 "ok) cat \"$1/payload.txt\" ;;\n"
+								 "ok) test \"$TASKFORGE_JOB_ID\" = task-id || exit 2; cat \"$1/payload.txt\" ;;\n"
 								 "fail) exit 7 ;;\n"
 								 "long) sleep 4 ;;\n"
 								 "signal) kill -TERM $$; echo signal-was-blocked ;;\n"
@@ -188,10 +188,10 @@ namespace
 			payload += "界";
 		}
 		std::ofstream(inputs / "payload.txt") << payload;
-		auto normal = executor.execute(definition, { "ok" }, inputs, outputs, directory.path() / "stdout", 0);
+		auto normal = executor.execute(definition, { "ok" }, inputs, outputs, directory.path() / "stdout", 0, "task-id");
 		require(normal && normal.value().exit_code == 0, "normal task failed");
 		require(normal.value().stdout_tail == payload.substr(54), "UTF-8 tail boundary is invalid");
-		auto failure = executor.execute(definition, { "fail" }, inputs, outputs, directory.path() / "stdout", 0);
+		auto failure = executor.execute(definition, { "fail" }, inputs, outputs, directory.path() / "stdout", 0, "task-id");
 		require(failure && failure.value().exit_code == 7, "nonzero task exit was lost");
 
 		sigset_t signals;
@@ -199,20 +199,20 @@ namespace
 		sigemptyset(&signals);
 		sigaddset(&signals, SIGTERM);
 		require(pthread_sigmask(SIG_BLOCK, &signals, &previous) == 0, "cannot block test signal");
-		auto signaled = executor.execute(definition, { "signal" }, inputs, outputs, directory.path() / "stdout", 0);
+		auto signaled = executor.execute(definition, { "signal" }, inputs, outputs, directory.path() / "stdout", 0, "task-id");
 		require(pthread_sigmask(SIG_SETMASK, &previous, nullptr) == 0, "cannot restore test signal mask");
 		require(signaled && signaled.value().exit_code != 0 && signaled.value().stdout_tail.empty(), "worker signal mask leaked into task");
 
 		TaskExecutor short_timeout({ definition }, directory.path().string(), 1);
 		auto started = std::chrono::steady_clock::now();
-		auto timed = short_timeout.execute(definition, { "timeout" }, inputs, outputs, directory.path() / "stdout", 30);
+		auto timed = short_timeout.execute(definition, { "timeout" }, inputs, outputs, directory.path() / "stdout", 30, "task-id");
 		require(!timed && timed.error().find("timed out after 1 seconds") != std::string::npos, "timeout was not capped");
 		require(std::chrono::steady_clock::now() - started < std::chrono::seconds(3), "timeout did not bound task execution");
 		std::this_thread::sleep_for(std::chrono::seconds(2));
 		require(!std::filesystem::exists(outputs / "descendant.txt"), "descendant survived timeout");
 
 		TaskExecutor capped({ definition }, directory.path().string(), 2);
-		auto large = capped.execute(definition, { "long" }, inputs, outputs, directory.path() / "stdout", 4294967297LL);
+		auto large = capped.execute(definition, { "long" }, inputs, outputs, directory.path() / "stdout", 4294967297LL, "task-id");
 		require(!large && large.error().find("timed out after 2 seconds") != std::string::npos, "timeout narrowed before applying the cap");
 	}
 }

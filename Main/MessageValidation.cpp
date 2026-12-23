@@ -149,6 +149,10 @@ auto MessageValidation::validate_request(const boost::json::object& message) -> 
 	{
 		return std::unexpected("output_prefix must be a non-empty string without NUL");
 	}
+	if (message.at("output_prefix").as_string().starts_with("taskforge/receipts/"))
+	{
+		return std::unexpected("output_prefix is reserved for completion receipts");
+	}
 
 	return {};
 }
