@@ -73,6 +73,10 @@ auto MessageValidation::validate_request(const boost::json::object& message) -> 
 			return std::unexpected("task.arguments must be an array of strings");
 		}
 
+		if (task.at("arguments").as_array().size() > 64)
+		{
+			return std::unexpected("task.arguments must contain at most 64 strings");
+		}
 		for (const auto& argument : task.at("arguments").as_array())
 		{
 			if (!argument.is_string() || argument.as_string().find('\0') != boost::json::string::npos)
@@ -98,6 +102,13 @@ auto MessageValidation::validate_request(const boost::json::object& message) -> 
 		return std::unexpected("download_s3 is required and must be an array");
 	}
 
+	if (message.at("download_s3").as_array().size() > 32)
+	{
+		return std::unexpected("download_s3 must contain at most 32 objects");
+	}
+
+	const auto& name = task.at("name").as_string();
+	const std::string_view suffix = name == "wordcount" ? ".wordcount.txt" : name == "checksum" ? ".sha256.txt" : "";
 	std::unordered_set<std::string> filenames;
 	for (const auto& entry : message.at("download_s3").as_array())
 	{
@@ -119,6 +130,10 @@ auto MessageValidation::validate_request(const boost::json::object& message) -> 
 
 		// S3 경로가 달라도 워커는 모든 입력을 한 디렉터리에 저장합니다.
 		auto filename = std::filesystem::path(entry_object.at("key").as_string().c_str()).filename().string();
+		if (filename.size() + suffix.size() > 255)
+		{
+			return std::unexpected("input or output filename exceeds 255 bytes");
+		}
 		if (filename.empty() || filename == "." || filename == ".." || !filenames.insert(filename).second)
 		{
 			return std::unexpected("download_s3 keys must have distinct file names");

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Annotated
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, ValidationInfo, field_validator
 
 NulFreeString = Annotated[str, Field(pattern=r"^[^\x00]*$")]
 
@@ -22,13 +22,23 @@ class InputFile(BaseModel):
 
 class CreateJobRequest(BaseModel):
     task_name: NulFreeString = Field(min_length=1, max_length=128)
-    arguments: list[NulFreeString] = Field(default_factory=list)
-    input_files: list[InputFile] = Field(default_factory=list)
+    arguments: list[NulFreeString] = Field(default_factory=list, max_length=64)
+    input_files: list[InputFile] = Field(default_factory=list, max_length=32)
     timeout_sec: int | None = Field(default=None, strict=True, ge=1, le=3600)
+
+    @field_validator("timeout_sec", mode="before")
+    @classmethod
+    def integer_value(cls, value: object) -> object:
+        if isinstance(value, float) and value.is_integer():
+            return int(value)
+        return value
 
     @field_validator("input_files")
     @classmethod
-    def unique_filenames(cls, files: list[InputFile]) -> list[InputFile]:
+    def validate_filenames(cls, files: list[InputFile], info: ValidationInfo) -> list[InputFile]:
+        suffix = {"wordcount": ".wordcount.txt", "checksum": ".sha256.txt"}.get(info.data.get("task_name"), "")
+        if any(len(file.filename.encode()) + len(suffix) > 255 for file in files):
+            raise ValueError("input or output filename exceeds 255 bytes")
         if len({file.filename for file in files}) != len(files):
             raise ValueError("input filenames must be unique")
         return files

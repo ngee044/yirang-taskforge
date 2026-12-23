@@ -87,6 +87,32 @@ namespace
 		auto input = boost::json::object{ { "bucket", "inputs" }, { "key", "a/file" }, { "method", "GET" } };
 		message["download_s3"] = boost::json::array{ input };
 		require(MessageValidation::validate_request(message).has_value(), "valid download rejected");
+		auto bounded = message;
+		auto& files = bounded["download_s3"].as_array();
+		files[0].as_object()["key"] = std::string(241, 'a');
+		require(MessageValidation::validate_request(bounded).has_value(), "wordcount boundary rejected");
+		files[0].as_object()["key"] = std::string(242, 'a');
+		require(!MessageValidation::validate_request(bounded), "wordcount suffix omitted from filename limit");
+		bounded["task"].as_object()["name"] = "checksum";
+		files[0].as_object()["key"] = std::string(244, 'a');
+		require(MessageValidation::validate_request(bounded).has_value(), "checksum boundary rejected");
+		files[0].as_object()["key"] = std::string(245, 'a');
+		require(!MessageValidation::validate_request(bounded), "checksum suffix omitted from filename limit");
+		files.clear();
+		for (int i = 0; i < 33; ++i)
+		{
+			auto file = input;
+			file["key"] = std::to_string(i);
+			files.push_back(file);
+		}
+		require(!MessageValidation::validate_request(bounded), "too many inputs");
+		files.pop_back();
+		auto& args = bounded["task"].as_object()["arguments"].as_array();
+		args.resize(64, "");
+		require(MessageValidation::validate_request(bounded).has_value(), "maximum cardinality rejected");
+		args.push_back("");
+		require(!MessageValidation::validate_request(bounded), "too many arguments");
+
 		for (const auto& key : { "a/", "a/.", "a/..", "b/file" })
 		{
 			invalid = message;

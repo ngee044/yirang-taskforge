@@ -1,4 +1,4 @@
-import { Body, Controller, Get, HttpCode, Param, Post } from '@nestjs/common';
+import { BadRequestException, Body, Controller, Get, HttpCode, Param, Post } from '@nestjs/common';
 
 import { Envelope, successEnvelope } from '../common/envelope';
 import { CreateJobDto } from './dto/create-job.dto';
@@ -12,6 +12,17 @@ export class JobsController {
   @Post('jobs')
   @HttpCode(202)
   async create(@Body() dto: CreateJobDto): Promise<Envelope<CreateJobResult>> {
+    const suffix =
+      dto.task_name === 'wordcount'
+        ? '.wordcount.txt'
+        : dto.task_name === 'checksum'
+          ? '.sha256.txt'
+          : '';
+    if (
+      dto.input_files?.some(({ filename }) => Buffer.byteLength(filename) + suffix.length > 255)
+    ) {
+      throw new BadRequestException('input or output filename exceeds 255 bytes');
+    }
     const result = await this.jobs.createJob(dto);
     return successEnvelope(result);
   }

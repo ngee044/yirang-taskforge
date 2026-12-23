@@ -2,12 +2,16 @@
 package handlers
 
 import (
+	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"strings"
 
 	"github.com/gin-gonic/gin"
+	"github.com/gin-gonic/gin/binding"
 	"github.com/google/uuid"
 
 	"github.com/ngee044/yirang-taskforge/Interface/golang/internal/response"
@@ -30,17 +34,28 @@ type inputFileDTO struct {
 
 type createJobDTO struct {
 	TaskName   string         `json:"task_name" binding:"required,max=128"`
-	Arguments  []*string      `json:"arguments"`
-	InputFiles []inputFileDTO `json:"input_files"`
+	Arguments  []*string      `json:"arguments" binding:"max=64"`
+	InputFiles []inputFileDTO `json:"input_files" binding:"max=32"`
 	// A pointer lets an explicit 0 reach gte=1; with a plain int omitempty treats 0 as absent.
-	TimeoutSec *int `json:"timeout_sec" binding:"omitempty,gte=1,lte=3600"`
+	TimeoutSec *float64 `json:"timeout_sec" binding:"omitempty,gte=1,lte=3600"`
 }
 
 // Create handles POST /api/v1/jobs and replies 202 with presigned upload URLs.
 func (h *JobsHandler) Create(c *gin.Context) {
 	// Omitted arrays stay empty. JSON null resets a slice or an argument pointer to nil.
 	dto := createJobDTO{Arguments: []*string{}, InputFiles: []inputFileDTO{}}
-	if err := c.ShouldBindJSON(&dto); err != nil {
+	// Read the whole bounded body, including trailing whitespace and chunked requests.
+	body, err := io.ReadAll(http.MaxBytesReader(c.Writer, c.Request.Body, 64<<10))
+	var tooLarge *http.MaxBytesError
+	if errors.As(err, &tooLarge) {
+		response.Error(c, http.StatusRequestEntityTooLarge, "request_too_large", "request exceeds 65536 bytes")
+		return
+	}
+	if err != nil || !json.Valid(body) {
+		response.Error(c, http.StatusBadRequest, "invalid_request", "request body is invalid")
+		return
+	}
+	if err := binding.JSON.BindBody(body, &dto); err != nil {
 		// The binder's message names Go struct fields and types, which leaks internals (NFR-SEC-03).
 		slog.Warn("create job binding failed", "error", err)
 		response.Error(c, http.StatusBadRequest, "invalid_request", "request body is invalid")
@@ -69,10 +84,11 @@ func (h *JobsHandler) Create(c *gin.Context) {
 		arguments = append(arguments, *arg)
 	}
 
+	suffix := map[string]string{"wordcount": ".wordcount.txt", "checksum": ".sha256.txt"}[dto.TaskName]
 	filenames := make([]string, 0, len(dto.InputFiles))
 	seen := make(map[string]bool, len(dto.InputFiles))
 	for _, file := range dto.InputFiles {
-		if !validFilename(file.Filename) || seen[file.Filename] {
+		if !validFilename(file.Filename) || len(file.Filename)+len(suffix) > 255 || seen[file.Filename] {
 			response.Error(c, http.StatusBadRequest, "invalid_filename",
 				"input filenames must be valid and unique")
 			return
@@ -83,7 +99,11 @@ func (h *JobsHandler) Create(c *gin.Context) {
 
 	timeoutSec := 0
 	if dto.TimeoutSec != nil {
-		timeoutSec = *dto.TimeoutSec
+		if *dto.TimeoutSec != math.Trunc(*dto.TimeoutSec) {
+			response.Error(c, http.StatusBadRequest, "invalid_request", "timeout_sec must be an integer")
+			return
+		}
+		timeoutSec = int(*dto.TimeoutSec)
 	}
 
 	result, err := h.jobs.CreateJob(c.Request.Context(), service.CreateJobInput{

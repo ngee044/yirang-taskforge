@@ -8,6 +8,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.api.envelope import failure
 from app.api.routes import router
@@ -19,6 +20,30 @@ from app.repositories.sqs_repo import SQSRepository
 from app.services.job_service import JobService
 
 logger = logging.getLogger("taskforge")
+
+
+class RequestSizeLimit:
+    """본문을 파싱하기 전에 청크 전송까지 포함해 상한을 적용합니다."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http" or scope["method"] != "POST":
+            await self.app(scope, receive, send)
+            return
+
+        size = 0
+
+        async def limited_receive() -> Message:
+            nonlocal size
+            message = await receive()
+            size += len(message.get("body", b""))
+            if size > 65536:
+                raise StarletteHTTPException(413, "request exceeds 65536 bytes")
+            return message
+
+        await self.app(scope, limited_receive, send)
 
 
 @asynccontextmanager
@@ -50,6 +75,7 @@ async def lifespan(app: FastAPI):
 
 def create_app() -> FastAPI:
     app = FastAPI(title="yirang-taskforge interface (python)", lifespan=lifespan)
+    app.add_middleware(RequestSizeLimit)
     app.include_router(router)
 
     # 요청 검증 실패는 FastAPI 기본 {"detail": [...]} 대신 계약 A 공통 envelope로 응답한다.
@@ -70,6 +96,8 @@ def create_app() -> FastAPI:
     # 라우팅·메서드 오류(404/405)도 envelope를 유지한다
     @app.exception_handler(StarletteHTTPException)
     async def http_error(_: Request, exc: StarletteHTTPException):
+        if exc.status_code == 413:
+            return failure("request_too_large", "request exceeds 65536 bytes", status_code=413)
         code = "not_found" if exc.status_code == 404 else "http_error"
 
         return failure(code, str(exc.detail), status_code=exc.status_code)

@@ -256,7 +256,10 @@ def main() -> None:
                     result = document(file_job)
                     assert result["status"] == expected, result
                     if expected == "failed":
-                        assert result["retry_count"] == 4 and "cannot save input" in str(result["failure_reason"])
+                        if len(name) > 255:
+                            assert "retry_count" not in result and "255 bytes" in str(result["failure_reason"])
+                        else:
+                            assert result["retry_count"] == 4 and "cannot save input" in str(result["failure_reason"])
                         assert "result_download_url" not in result
                     docker("exec", worker_name, "test", "!", "-e", f"{configuration['dlq_path']}/{file_job}.json")
                 finally:

@@ -18,11 +18,13 @@ func TestCreateJobDTOTimeoutSec(t *testing.T) {
 		name    string
 		body    string
 		wantErr bool
-		want    *int
+		want    *float64
 	}{
 		{name: "absent", body: `{"task_name":"wordcount"}`},
 		{name: "null", body: `{"task_name":"wordcount","timeout_sec":null}`},
 		{name: "in range", body: `{"task_name":"wordcount","timeout_sec":30}`, want: intPtr(30)},
+		{name: "integer value", body: `{"task_name":"wordcount","timeout_sec":30.0}`, want: intPtr(30)},
+		{name: "exponent", body: `{"task_name":"wordcount","timeout_sec":3e1}`, want: intPtr(30)},
 		{name: "zero", body: `{"task_name":"wordcount","timeout_sec":0}`, wantErr: true},
 		{name: "above max", body: `{"task_name":"wordcount","timeout_sec":3601}`, wantErr: true},
 	}
@@ -72,4 +74,4 @@ func TestCreateRejectsInvalidFields(t *testing.T) {
 	}
 }
 
-func intPtr(v int) *int { return &v }
+func intPtr(v float64) *float64 { return &v }
