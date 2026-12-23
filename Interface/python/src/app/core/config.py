@@ -34,6 +34,10 @@ class Settings(BaseSettings):
         """필수값이 없으면 부트 시점에 즉시 실패한다."""
         if not self.sqs_request_queue_url:
             raise ValueError("SQS_REQUEST_QUEUE_URL is required")
+        if not 1 <= self.s3_presign_ttl_sec <= 604800:
+            raise ValueError("S3_PRESIGN_TTL_SEC must be 1..604800")
+        if self.redis_ttl_sec < 0:
+            raise ValueError("REDIS_TTL_SEC must be non-negative")
         if not self.s3_bucket:
             raise ValueError("S3_BUCKET is required")
 

@@ -1,16 +1,26 @@
 #include "MessageValidation.h"
+#include "StorageKeys.h"
 
 #include <algorithm>
+#include <filesystem>
 #include <format>
+#include <limits>
+#include <unordered_set>
 
 namespace
 {
 	constexpr size_t job_id_max_length = 64;
+
+	auto is_nonempty_text(const boost::json::value* value) -> bool
+	{
+		return value != nullptr && value->is_string() && !value->as_string().empty() && value->as_string().find('\0') == boost::json::string::npos;
+	}
 }
 
 auto MessageValidation::is_valid_job_id(std::string_view job_id) -> bool
 {
-	if (job_id.empty() || job_id.size() > job_id_max_length)
+	// 작업 상태와 무기한 카탈로그는 같은 Redis 키 공간을 사용합니다.
+	if (job_id.empty() || job_id.size() > job_id_max_length || job_id == task_catalog_key)
 	{
 		return false;
 	}
@@ -33,7 +43,7 @@ auto MessageValidation::validate_request(const boost::json::object& message) -> 
 	const auto& job_id = message.at("job_id").as_string();
 	if (!is_valid_job_id(std::string_view(job_id.data(), job_id.size())))
 	{
-		return std::unexpected(std::format("job_id must match [A-Za-z0-9_-]{{1,{}}}", job_id_max_length));
+		return std::unexpected(std::format("job_id must match [A-Za-z0-9_-]{{1,{}}} and not be {}", job_id_max_length, task_catalog_key));
 	}
 
 	if (!message.contains("mode") || !message.at("mode").is_string())
@@ -51,10 +61,10 @@ auto MessageValidation::validate_request(const boost::json::object& message) -> 
 		return std::unexpected("task is required and must be an object");
 	}
 
-	auto task = message.at("task").as_object();
-	if (!task.contains("name") || !task.at("name").is_string() || task.at("name").as_string().empty())
+	const auto& task = message.at("task").as_object();
+	if (!is_nonempty_text(task.if_contains("name")))
 	{
-		return std::unexpected("task.name is required and must be a non-empty string");
+		return std::unexpected("task.name must be a non-empty string without NUL");
 	}
 
 	if (task.contains("arguments"))
@@ -64,11 +74,15 @@ auto MessageValidation::validate_request(const boost::json::object& message) -> 
 			return std::unexpected("task.arguments must be an array of strings");
 		}
 
+		if (task.at("arguments").as_array().size() > 64)
+		{
+			return std::unexpected("task.arguments must contain at most 64 strings");
+		}
 		for (const auto& argument : task.at("arguments").as_array())
 		{
-			if (!argument.is_string())
+			if (!argument.is_string() || argument.as_string().find('\0') != boost::json::string::npos)
 			{
-				return std::unexpected("task.arguments must contain only strings");
+				return std::unexpected("task.arguments must contain only strings without NUL");
 			}
 		}
 	}
@@ -78,11 +92,25 @@ auto MessageValidation::validate_request(const boost::json::object& message) -> 
 		return std::unexpected("task.timeout_sec must be an integer");
 	}
 
+	const auto* retries = message.if_contains("dlq_try_count");
+	if (retries != nullptr && (!retries->is_int64() || retries->as_int64() < 0 || retries->as_int64() >= std::numeric_limits<int>::max()))
+	{
+		return std::unexpected("dlq_try_count must be a non-negative integer with room for another attempt");
+	}
+
 	if (!message.contains("download_s3") || !message.at("download_s3").is_array())
 	{
 		return std::unexpected("download_s3 is required and must be an array");
 	}
 
+	if (message.at("download_s3").as_array().size() > 32)
+	{
+		return std::unexpected("download_s3 must contain at most 32 objects");
+	}
+
+	const auto& name = task.at("name").as_string();
+	const std::string_view suffix = name == "wordcount" ? ".wordcount.txt" : name == "checksum" ? ".sha256.txt" : "";
+	std::unordered_set<std::string> filenames;
 	for (const auto& entry : message.at("download_s3").as_array())
 	{
 		if (!entry.is_object())
@@ -90,15 +118,26 @@ auto MessageValidation::validate_request(const boost::json::object& message) -> 
 			return std::unexpected("download_s3 entries must be objects");
 		}
 
-		auto entry_object = entry.as_object();
-		if (!entry_object.contains("bucket") || !entry_object.at("bucket").is_string() || entry_object.at("bucket").as_string().empty())
+		const auto& entry_object = entry.as_object();
+		if (!is_nonempty_text(entry_object.if_contains("bucket")))
 		{
-			return std::unexpected("download_s3.bucket is required and must be a non-empty string");
+			return std::unexpected("download_s3.bucket must be a non-empty string without NUL");
 		}
 
-		if (!entry_object.contains("key") || !entry_object.at("key").is_string() || entry_object.at("key").as_string().empty())
+		if (!is_nonempty_text(entry_object.if_contains("key")))
 		{
-			return std::unexpected("download_s3.key is required and must be a non-empty string");
+			return std::unexpected("download_s3.key must be a non-empty string without NUL");
+		}
+
+		// S3 경로가 달라도 워커는 모든 입력을 한 디렉터리에 저장합니다.
+		auto filename = std::filesystem::path(entry_object.at("key").as_string().c_str()).filename().string();
+		if (filename.size() + suffix.size() > 255)
+		{
+			return std::unexpected("input or output filename exceeds 255 bytes");
+		}
+		if (filename.empty() || filename == "." || filename == ".." || !filenames.insert(filename).second)
+		{
+			return std::unexpected("download_s3 keys must have distinct file names");
 		}
 
 		if (!entry_object.contains("method") || !entry_object.at("method").is_string())
@@ -107,9 +146,13 @@ auto MessageValidation::validate_request(const boost::json::object& message) -> 
 		}
 	}
 
-	if (!message.contains("output_prefix") || !message.at("output_prefix").is_string() || message.at("output_prefix").as_string().empty())
+	if (!is_nonempty_text(message.if_contains("output_prefix")))
 	{
-		return std::unexpected("output_prefix is required and must be a non-empty string");
+		return std::unexpected("output_prefix must be a non-empty string without NUL");
+	}
+	if (message.at("output_prefix").as_string().starts_with(StorageKeys::receipts))
+	{
+		return std::unexpected("output_prefix is reserved for completion receipts");
 	}
 
 	return {};

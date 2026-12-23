@@ -2,25 +2,46 @@
 
 from __future__ import annotations
 
-from pydantic import BaseModel, Field, field_validator
+from typing import Annotated
+
+from pydantic import BaseModel, Field, ValidationInfo, field_validator
+
+NulFreeString = Annotated[str, Field(pattern=r"^[^\x00]*$")]
 
 
 class InputFile(BaseModel):
-    filename: str = Field(min_length=1, max_length=255)
+    filename: NulFreeString = Field(min_length=1, max_length=255)
 
     @field_validator("filename")
     @classmethod
     def reject_path_traversal(cls, value: str) -> str:
-        if "/" in value or "\\" in value or ".." in value:
-            raise ValueError("filename must not contain path separators")
+        if value == "." or "/" in value or "\\" in value or ".." in value:
+            raise ValueError("invalid input filename")
         return value
 
 
 class CreateJobRequest(BaseModel):
-    task_name: str = Field(min_length=1, max_length=128)
-    arguments: list[str] = Field(default_factory=list)
-    input_files: list[InputFile] = Field(default_factory=list)
-    timeout_sec: int | None = Field(default=None, ge=1, le=3600)
+    task_name: NulFreeString = Field(min_length=1, max_length=128)
+    arguments: list[NulFreeString] = Field(default_factory=list, max_length=64)
+    input_files: list[InputFile] = Field(default_factory=list, max_length=32)
+    timeout_sec: int | None = Field(default=None, strict=True, ge=1, le=3600)
+
+    @field_validator("timeout_sec", mode="before")
+    @classmethod
+    def integer_value(cls, value: object) -> object:
+        if isinstance(value, float) and value.is_integer():
+            return int(value)
+        return value
+
+    @field_validator("input_files")
+    @classmethod
+    def validate_filenames(cls, files: list[InputFile], info: ValidationInfo) -> list[InputFile]:
+        suffix = {"wordcount": ".wordcount.txt", "checksum": ".sha256.txt"}.get(info.data.get("task_name"), "")
+        if any(len(file.filename.encode()) + len(suffix) > 255 for file in files):
+            raise ValueError("input or output filename exceeds 255 bytes")
+        if len({file.filename for file in files}) != len(files):
+            raise ValueError("input filenames must be unique")
+        return files
 
 
 class UploadURL(BaseModel):

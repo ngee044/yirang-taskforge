@@ -8,6 +8,7 @@
 
 #include <filesystem>
 #include <format>
+#include <limits>
 
 using namespace Utilities;
 
@@ -23,6 +24,9 @@ Configurations::Configurations(const ArgumentParser& arguments)
 	, redis_port_(6379)
 	, redis_db_index_(0)
 	, redis_ttl_sec_(3600)
+	, redis_connect_timeout_ms_(1000)
+	, redis_command_timeout_ms_(2000)
+	, redis_startup_timeout_ms_(15000)
 	, aws_region_("us-east-1")
 	, aws_access_key_("")
 	, aws_secret_key_("")
@@ -78,6 +82,18 @@ auto Configurations::redis_db_index(void) const -> int { return redis_db_index_;
 
 auto Configurations::redis_ttl_sec(void) const -> long { return redis_ttl_sec_; }
 
+auto Configurations::redis_connect_timeout_ms(void) const -> int { return redis_connect_timeout_ms_; }
+
+auto Configurations::redis_command_timeout_ms(void) const -> int { return redis_command_timeout_ms_; }
+
+auto Configurations::redis_startup_timeout_ms(void) const -> int { return redis_startup_timeout_ms_; }
+
+auto Configurations::redis_attempt_budget_ms(void) const -> int64_t
+{
+	// TCP 연결, SELECT(필요 시), 상태 확인과 카탈로그 저장을 포함합니다.
+	return redis_connect_timeout_ms_ + (redis_db_index_ == 0 ? 2LL : 3LL) * redis_command_timeout_ms_;
+}
+
 auto Configurations::aws_region(void) const -> std::string { return aws_region_; }
 
 auto Configurations::aws_access_key(void) const -> std::string { return aws_access_key_; }
@@ -120,6 +136,11 @@ auto Configurations::validate_required(void) const -> std::expected<void, std::s
 	if (s3_bucket_.empty())
 	{
 		return std::unexpected("s3_bucket is required");
+	}
+
+	if (redis_connect_timeout_ms_ <= 0 || redis_command_timeout_ms_ <= 0 || redis_startup_timeout_ms_ <= 0 || redis_attempt_budget_ms() > redis_startup_timeout_ms_)
+	{
+		return std::unexpected("Redis timeouts must be positive and allow one startup attempt");
 	}
 
 	if (task_whitelist_.empty())
@@ -199,6 +220,16 @@ auto Configurations::load(void) -> void
 	read_int("redis_port", redis_port_);
 	read_int("redis_db_index", redis_db_index_);
 	read_long("redis_ttl_sec", redis_ttl_sec_);
+	auto read_timeout = [&message](const char* key, int& target)
+	{
+		if (const auto* value = message.if_contains(key))
+		{
+			target = (value->is_int64() && value->as_int64() > 0 && value->as_int64() <= std::numeric_limits<int>::max()) ? static_cast<int>(value->as_int64()) : 0;
+		}
+	};
+	read_timeout("redis_connect_timeout_ms", redis_connect_timeout_ms_);
+	read_timeout("redis_command_timeout_ms", redis_command_timeout_ms_);
+	read_timeout("redis_startup_timeout_ms", redis_startup_timeout_ms_);
 
 	read_string("aws_region", aws_region_);
 	read_string("aws_access_key", aws_access_key_);
@@ -230,17 +261,19 @@ auto Configurations::load(void) -> void
 				continue;
 			}
 
-			auto entry_object = entry.as_object();
-			if (!entry_object.contains("name") || !entry_object.at("name").is_string() || !entry_object.contains("executable")
-				|| !entry_object.at("executable").is_string())
+			const auto& entry_object = entry.as_object();
+			const auto* name = entry_object.if_contains("name");
+			const auto* executable = entry_object.if_contains("executable");
+			if (name == nullptr || !name->is_string() || name->as_string().empty() || name->as_string().find('\0') != boost::json::string::npos || executable == nullptr
+				|| !executable->is_string() || executable->as_string().empty() || executable->as_string().find('\0') != boost::json::string::npos)
 			{
-				Logger::handle().write(LogTypes::Warning, "task_whitelist entry without name/executable is ignored");
+				Logger::handle().write(LogTypes::Warning, "task_whitelist entry with invalid name/executable is ignored");
 				continue;
 			}
 
 			TaskDefinition definition;
-			definition.name = entry_object.at("name").as_string().c_str();
-			definition.executable = entry_object.at("executable").as_string().c_str();
+			definition.name = name->as_string().c_str();
+			definition.executable = executable->as_string().c_str();
 			if (entry_object.contains("description") && entry_object.at("description").is_string())
 			{
 				definition.description = entry_object.at("description").as_string().c_str();

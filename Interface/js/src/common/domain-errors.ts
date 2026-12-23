@@ -21,6 +21,12 @@ export class CatalogNotFoundError extends DomainError {
   }
 }
 
+export class IdempotencyConflict extends DomainError {
+  constructor() {
+    super('idempotency_conflict', 'idempotency key already used for another request');
+  }
+}
+
 export class EnqueueError extends DomainError {
   constructor(message: string) {
     super('create_failed', message);

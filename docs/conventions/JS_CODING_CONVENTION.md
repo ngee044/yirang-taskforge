@@ -3,16 +3,16 @@
 | 항목 | 내용 |
 |---|---|
 | 문서 ID | YTF-CONV-JS-001 |
-| 버전 | 1.2.0 |
+| 버전 | 1.2.1 |
 | 기준 표준 | 프로젝트 코드 규약; 체크아웃 설정·API 확인 |
 | 작성일 | 2026-11-07 (현행화 판) |
-| 최종 수정일 | 2026-11-07 |
+| 최종 수정일 | 2026-12-23 |
 | 상태 | Active — 사용자 승인 여부를 뜻하지 않음 |
-| 대상 커밋 | `21888c7` |
+| 대상 커밋 | `9912846` |
 
 ## 현재 적용 상태
 
-대상은 `Interface/js`입니다. Docker/CI는 Node 22, package.json은 NestJS 11, TypeScript는 strict 설정입니다. build·lint·Prettier format:check·Jest 게이트가 있고 npm audit는 CI 미도입 규약입니다. JobsService는 기존 @Inject 토큰과 Pick으로 사용 메서드만 요구하며, 테스트의 어댑터 이중 단언을 제거했습니다. Redis는 HTTP drain 이후 onApplicationShutdown에서 닫습니다.
+대상은 `Interface/js`입니다. Docker/CI는 Node 22, package.json은 NestJS 11, TypeScript는 strict 설정입니다. build·lint·Prettier format:check·Jest 게이트가 있고 npm audit는 CI 미도입 규약입니다. JobsService는 기존 @Inject 토큰과 Pick으로 사용 메서드만 요구하며, 테스트의 어댑터 이중 단언을 제거했습니다. Redis는 HTTP drain 이후 onApplicationShutdown에서 닫습니다. JSON 파서는 원문을 보존하며 크기를 65,536바이트로 제한합니다. 컨트롤러에서 원문의 UTF-8 유효성을 확인합니다(`Interface/js/src/main.ts:15`, `Interface/js/src/jobs/jobs.controller.ts:32`).
 
 yirang-taskforge의 `Interface/js`(NestJS 기반 REST API, TypeScript strict)에 적용하는 코딩 규약입니다. 원본 가이드라인 저장소(`basic-ai-agent-guideline`)에 JS/TS 규약이 없어 Go/Python 규약 문서의 형식·원칙(계층 분리, 소비자 측 인터페이스, 경계에서만 HTTP 변환, 툴체인 게이트)을 준용하여 신규 작성했습니다.
 
@@ -101,7 +101,7 @@ Interface/js/
 ## 설정 관리
 
 - 12-factor: 모든 설정은 환경변수로 주입합니다. 하드코딩 금지.
-- `@nestjs/config` + 검증 함수로 부트 시 필수값(`SQS_REQUEST_QUEUE_URL`, `S3_BUCKET`, `REDIS_ADDR` 등)을 fail-fast 검사합니다.
+- `@nestjs/config` + 검증 함수로 부트 시 필수값(`SQS_REQUEST_QUEUE_URL`, `S3_BUCKET`과 서명·상태 TTL 범위 등)을 fail-fast 검사합니다.
 - 시크릿은 저장소·이미지에 포함하지 않습니다.
 
 ## 로깅
@@ -141,3 +141,4 @@ Interface/js/
 | 초기 언어 가이드 적용판 | 이전 판 | 초기 작성 및 누적 검증 기록 |
 | 1.1.0 | 2026-11-07 | 기존 언어 규칙 유지, 실제 구조·도구 상태·미도입 요구 구분 및 잘못된 경로/API 정정 |
 | 1.2.0 | 2026-11-07 | Pick 주입·HTTP drain 이후 종료·Prettier 게이트와 테스트 범위 반영 |
+| 1.2.1 | 2026-12-23 | 원문 검증과 기동 설정 검사 대상 반영 |

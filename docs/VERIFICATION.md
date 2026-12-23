@@ -3,82 +3,100 @@
 | 항목 | 내용 |
 |---|---|
 | 문서 ID | YTF-VER-001 |
-| 버전 | 2.1.0 |
+| 버전 | 2.3.0 |
 | 기준 표준 | ISO/IEC/IEEE 29119-3:2021 |
 | 작성일 | 2026-11-07 (현행화 판) |
-| 최종 수정일 | 2026-11-07 |
+| 최종 수정일 | 2026-12-23 |
 | 상태 | Active — 사용자 승인 여부를 뜻하지 않음 |
-| 대상 커밋 | `21888c7` |
+| 대상 커밋 | `9912846` |
 
 ## 1. 검증 대상과 환경
 
-최종 코드 범위는 `6f7fb67..21888c7`입니다. 주요 실행·독립 검증은 `8003716`에서 수행했고, 이후 `21888c7`은 Tests의 Boost 탐색에 `CONFIG` 한 단어를 추가했습니다. 이 보완 뒤 macOS 빌드·CTest 등록과 Linux Docker builder 단계의 CTest 5개를 다시 확인했습니다. 문서 작성자는 상위 세션·독립 verifier의 원 명령 종료 코드와 로그를 전달받아 기록했습니다.
+2026-12-22~23(KST)에 [PR #6](https://github.com/ngee044/yirang-taskforge/pull/6)의 `d50d729..9912846`을 검증했습니다. §3은 결함을 찾고 수정한 첫 다섯 차례의 기록입니다. 이어서 [설계 이슈 5건](task_list.md#설계-개선-계획-바로가기)을 구현하고 워커·API·문서로 나누어 검토했습니다. `0511dd2` 이후 바뀐 코드는 세 API의 발행 판정과 이에 대한 격리 시험입니다. 워커와 CppToolkit(`a3392056`)은 동일합니다.
 
-| 환경 | 확인 버전·범위 |
+| 환경 | 버전·범위 |
 |---|---|
-| macOS arm64 | Apple clang 21.0.0, CMake 4.3.4, Ninja 1.13.2; Go 1.26.4; Python 3.14.6, ruff 0.15.20 |
-| Node 로컬 독립 검사 | Node 26.7.0/npm 11.19.0 |
-| Node Linux 격리 검사 | Node 22.23.4/npm 10.9.9; Nest 11.1.28, TypeScript 5.9.3, lockfile 직접 의존성 26개 일치 |
-| C++ Linux | Docker worker Ubuntu 24.04 Docker builder 단계의 빌드·CTest |
-| 포맷 | 로컬 clang-format 19/22, Ubuntu clang-format 19.1.1 |
+| C++ 로컬 | macOS 26.6.2 arm64, Apple clang 21.0.0, C++23, clang-format 19.1.7, CMake 4.5.2, Ninja 1.13.2 |
+| API 로컬 | Go 1.27.5, Python 3.14.11, Ruff 0.15.20, Node 26.15.1, npm 11.21.3, TypeScript 5.9.3 |
+| Linux | 워커 Ubuntu 24.04 arm64, 컨테이너의 JS Node 22와 Python 3.12 |
+| 통합 | Docker Engine 28.4, Compose 2.39.4, LocalStack 3, Redis 7, 워커와 API 3종. 전용 프로젝트 이름으로 실행 |
 
 ## 2. 최종 실행 결과
 
-아래 원 명령은 모두 종료 코드 0입니다. 검사 도구가 정의되어 있다는 사실과 실제 실행·통과를 구분합니다.
+표에 기재한 명령은 모두 종료 코드 0입니다. 언어별 실행 디렉터리에서 검사했습니다. 집계는 각 실행기의 최종 한 번을 기준으로 하며 반복 실행 결과를 합산하지 않습니다.
 
-| 대상·작업 디렉터리 | 실제 명령·범위 | 등록 / 실행 / PASS / FAIL / SKIP |
+| 대상 | 실행 명령 | 등록 / 실행 / 통과 / 실패 / 건너뜀 |
 |---|---|---|
-| C++, 루트 | `./build.sh` | 컴파일·링크 성공 |
-| CTest, 루트 | `ctest --test-dir build -N`; `ctest --test-dir build --output-on-failure --no-tests=error` | 5 / 5 / 5 / 0 / 0 |
-| C++ 포맷, 루트 | `clang-format-19 --dry-run --Werror Main/*.cpp Main/*.h Tests/*.cpp` 및 로컬 22 동일 범위 | 위반 0; C++23 컴파일 표준 유지 |
-| Go, Interface/golang | `test -z "$(gofmt -l .)"`, `go build ./...`, `go vet ./...`, `go test -race ./...`; 최종 `go test -race -json ./...` | 최상위 10 / 10 / 10 / 0 / 0; 하위 테스트 7 / 7 / 7 / 0 / 0; 포맷 출력 0·빌드/vet 통과 |
-| Python, Interface/python | `.venv/bin/ruff check . ../../Tests/worker_recovery_test.py`; `.venv/bin/ruff format --check . ../../Tests/worker_recovery_test.py`; `.venv/bin/pytest -q` | pytest 8 / 8 / 8 / 0 / 0 |
-| JS, Interface/js | `npm run build`, `npm run lint`, `npm run format:check`, `npm test -- --runInBand` | Jest 3 suite, 9 / 9 / 9 / 0 / 0; macOS·Linux Node22 독립 확인 |
-| Docker, 루트 | `docker compose -f docker/docker-compose.yml build`; Docker builder 단계에서 `ctest --test-dir build --output-on-failure` | 전체 이미지 빌드 성공; CTest 5 / 5 / 5 / 0 / 0 |
-| E2E, 루트 | `bash docker/scripts/e2e_test.sh` | 19 / 19 / 19 / 0 / 0 |
-| 장애 복구, 루트 | `python3 Tests/worker_recovery_test.py` | 4그룹 / 4그룹 / 4그룹 / 0 / 0 |
+| C++ | `./build.sh`, `clang-format-19 --dry-run --Werror Main/*.cpp Main/*.h Tests/*.cpp` | 컴파일·링크 성공, 형식 위반 0건 |
+| CTest | `ctest --test-dir build -N`, `ctest --test-dir build --output-on-failure --no-tests=error` | 5 / 5 / 5 / 0 / 0 |
+| Go | `test -z "$(gofmt -l .)"`, `go build ./...`, `go vet ./...`, `go test -race -v -count=1 ./...` | 최상위 14 / 14 / 14 / 0 / 0, 하위 12 / 12 / 12 / 0 / 0. 시험 파일 없는 패키지 9개 별도 |
+| Python | `.venv/bin/ruff check . ../../Tests/*.py`, `.venv/bin/ruff format --check . ../../Tests/*.py`, `.venv/bin/pytest --collect-only -q`, `.venv/bin/pytest -q` | 포맷 22개 파일, pytest 11 / 11 / 11 / 0 / 0 |
+| TypeScript | `npm run build`, `node_modules/.bin/tsc --noEmit --incremental false`, `npm run lint`, `npm run format:check`, `npm test -- --runInBand` | Jest 3개 스위트, 12 / 12 / 12 / 0 / 0 |
+| JS 의존성 | `npm ls --depth=0`, `npm audit`, `npm audit --omit=dev` | 전체·운영 각각 지적 0건 |
+| Docker | `docker compose -p <전용명> -f docker/docker-compose.yml build`, 같은 프로젝트의 `up -d --wait` | 워커 이미지 빌드 단계의 CTest 5 / 5 / 5 / 0 / 0. 최종 API 3종을 다시 빌드하고 `up -d --no-deps --wait`로 교체 |
+| 통합 | `bash docker/scripts/e2e_test.sh` | 55 / 55 / 55 / 0 / 0 |
+| 격리 복구 | `python3 -u Tests/worker_recovery_test.py` | 11그룹 / 11 / 11 / 0 / 0 |
+| 격리 발행 | `python3 -u Tests/dispatch_test.py` | 13그룹 / 13 / 13 / 0 / 0 |
 
-`Tests/worker_recovery_test.py`는 표준 라이브러리 스크립트이며 Ruff는 **Python 프로젝트 작업 디렉터리와 설정**으로 검사했습니다. 루트 Ruff 기본값으로 검사한 결과가 아닙니다.
+로컬 집계와 [PR의 원격 검사](https://github.com/ngee044/yirang-taskforge/pull/6/checks)를 구분합니다. GitHub Actions는 Ubuntu 24.04에서 언어별 세 잡을 거친 뒤 워커 빌드·Compose 통합·격리 시험을 한 잡에서 실행합니다. 중간 구현 [`452a11f`](https://github.com/ngee044/yirang-taskforge/actions/runs/51253668038)와 [`0511dd2`](https://github.com/ngee044/yirang-taskforge/actions/runs/51258428543)에서 각각 네 잡이 모두 통과했습니다.
 
-## 3. 회귀가 확인한 동작
+## 3. 다섯 차례의 검사와 수정
 
-| 테스트 | 실제 확인 |
+다음은 첫 검증 범위 `d50d729..3e615c8`의 경과입니다. 최종 시험 수와 결과는 §2에서 확인합니다.
+
+| 차수 | 검사에서 확인한 문제 | 수정과 재검증 |
+|---|---|---|
+| 1 | 기준선의 CTest 5개·E2E 19건·복구 4그룹은 통과했습니다. 추가 시험에서 스키마 오류가 `done`을 덮고 카탈로그 TTL이 −1에서 3,600초로 바뀌었습니다. | 예약 키와 터미널 상태 검사를 회귀로 만들었습니다. 적용 전 CTest 종료 8, 격리 복구 종료 1을 확인했습니다. |
+| 2 | NUL 뒤에 접미사가 붙은 태스크 이름이 등록 이름과 같게 처리됐습니다. | `a0fc540`에서 유효한 ID만 조회하고 종결 상태를 먼저 확인합니다. 카탈로그 원문·TTL, 미등록·오류 메시지를 포함해 복구 5그룹과 CTest 5개를 통과했습니다. |
+| 3 | 오류 요청 36건 중 23건이 202로 접수됐습니다. 뒤이어 미등록 작업도 대기해 E2E는 31건 통과·24건 실패로 종료했습니다(코드 1). 긴 파일명을 포함한 두 입력에서 결과 하나만 생성돼도 작업이 성공했습니다. | `94d8559`에서 요청·메시지 검증과 로컬 파일 확인을 추가했습니다. 미등록 작업은 잘못된 입력 시험 전에 확인합니다. E2E 55건과 복구 6그룹을 통과했습니다. |
+| 4 | 설정·카운트·파일 쓰기 회귀에서 CTest 3개가 실패했습니다(코드 8). 직접 메시지의 `4294967297`초가 1초로 축소됐습니다. | `d7a29e2`에서 유효한 설정과 재시도 범위를 검사하고 파일 닫기 오류를 전파합니다. 큰 timeout의 상한을 적용한 뒤 CTest와 격리 실행을 통과했습니다. |
+| 5 | 파일명 끝 개행이 사라져 결과가 덮어써졌고 증분 빌드에서 배포 스크립트가 갱신되지 않았습니다. | `7eda21e`에서 파일명과 배포 단계를 수정했습니다. 실행 파일을 다시 링크하지 않고 스크립트와 설정이 복사됐으며, 두 태스크·세 API에서 일반·끝 개행·숨김 파일의 결과명과 내용 18건을 대조했습니다. |
+
+## 4. 리뷰와 추가 재현
+
+### 초기 결함과 시정 근거
+
+다음 관측값은 설계 개선 전인 `3e615c8`까지의 결과입니다. 완료 상태 기록 장애, 최초 발행 실패와 정숫값 표기에 대한 변경 후 결과는 아래 표에 정리했습니다.
+
+- 워커·API를 분리해 코드·구조·보안 리뷰 후 다시 검토했습니다. `fb72ebf`에서 Go 오류 필드, 카탈로그 키 공유, 실행 시도별 디렉터리, 실제 저장 경로 중복 검사를 보완했습니다. macOS에서 `Plain.txt`와 `plain.txt`가 같은 경로를 가리킬 때 작업이 실패하고 서로 다른 두 이름은 정상 처리됐습니다.
+- 병렬 빌드 중 정상 태스크가 1초 제한을 넘겨 `executor`가 한 번 실패했습니다(CTest 종료 8). 일반 동작 시험의 제한과 시간 제한 시험을 분리했습니다. 1초·2초 상한 검사를 유지한 채 전체 CTest와 `ctest --test-dir build -R '^executor$' --repeat until-fail:3 --output-on-failure`를 통과했습니다.
+- macOS 파일 크기 제한에서 12,813바이트 중 1,024바이트만 저장됐습니다. Linux의 1 MiB 임시 공간에 2 MiB 객체를 저장해도 같은 문제가 발생했습니다. `bb9e2bf`에서 단일 S3 응답의 길이·스트림·닫기 결과를 검사한 뒤 두 경우 모두 실행 전 실패했고 빈 객체는 정상 처리됐습니다.
+- `npm audit`와 `npm audit --omit=dev`의 초기 종료 코드는 각각 1이며 보고 건수는 19건과 5건입니다. `3e615c8`에서 `package.json` 범위를 유지한 채 `npm audit fix --package-lock-only --ignore-scripts`로 잠금 파일을 갱신했습니다. 감사 결과는 실행 시점의 레지스트리 기준입니다.
+- IT-10·13·25에서 첫 실패 후 해당 DLQ 파일만 제거했을 때 다운로드 시도 12회와 재발행 대기 1,225·2,148·4,394ms를 기록했습니다. 네 번째 실패 후 `retry_count=4`와 DLQ 정리를 확인했습니다. IT-15에서 첫 재시도 중 업로드하면 결과값 5로 완료되고 이전 실패 사유가 제거됐습니다.
+- IT-14·28에서 첫 태스크 실행 직후 Redis의 완료 기록을 막으면 원본 메시지가 유지되고 복구 후 실행 횟수가 2회가 됐습니다. 종결 후 재발행하면 횟수는 그대로였습니다. 자세한 조건은 [STP](STP.md), [설계 이슈 #5](https://github.com/ngee044/yirang-taskforge/issues/5)에서 확인합니다.
+- IT-08·09·19의 격리 큐에서 스키마 오류 5종, 무효 ID의 상태 기록 차단과 작업 영역 밖 표식 파일 보존, FIFO 재발행 실패 후 상태 종결과 DLQ 정리를 확인했습니다. IT-22에서 3초 태스크를 실행 중인 워커는 종료 요청 후 3.04초에 `done`과 빈 큐를, 백오프 중인 워커는 1.40초에 `queued`와 재발행 1건을 남겼습니다. 두 종료 코드는 0입니다.
+- IT-11·12에서 세 API에 대해 Redis 일시 정지 중 작업 접수·조회와 카탈로그 조회는 2.010–2.030초에, LocalStack 정지 중 접수는 4.079–5.112초에 500을 반환했습니다. 동시 정지 시 `/readyz`는 503과 `unavailable`, `/healthz`는 200이었고 재개 후 세 API 모두 정상으로 돌아왔습니다. 외부에서 관측한 `/readyz` 왕복 시간은 3.006–3.009초입니다. 서비스의 3초 예산과 구분하며 외부 왕복 3초 이내를 보장하지 않습니다.
+
+### 설계 개선 검증
+
+`9912846`에서 위 자동 시험을 다시 실행했습니다. 아래의 수동 시험은 자동 시험 건수에 합산하지 않았습니다. 장애 주입 절차와 성공 조건은 [STP §3](STP.md)에 있습니다.
+
+| 작업·시험 | 검증 방법과 결과 |
 |---|---|
-| CTest validation/dlq/executor | 메시지 경계·카운트/파일 오류·정상/비영 exit·UTF-8 절단·timeout cap·자손 종료·자식 신호 마스크 |
-| CTest task_scripts/startup_shutdown | 숨김/혼합/빈 입력; Redis 연결 실패 중 SIGTERM이 crash 대신 exit 1 정리로 종료 |
-| 복구 그룹 1 | Redis 쓰기 실패 시 원본 유지; 복구 후 failed 저장·ACK |
-| 복구 그룹 2 | Redis WRONGTYPE 읽기 실패 시 원본·기존 값 보존; nil로 복구 후 종결·ACK |
-| 복구 그룹 3/4 | 초기 상태 없는 정상 done·터미널 재수신 문서 불변, 정상 SIGTERM exit 0 |
-| API health | Go 공유 deadline/요청 취소; Python 동시 시작과 timeout=0 경계; JS 가상시간 3000ms; 오류 응답 비노출 |
-| JS shutdown | 실제 Nest HTTP 요청의 마지막 Redis 쓰기가 끝난 뒤 quit |
+| [T-017 · #5](https://github.com/ngee044/yirang-taskforge/issues/5) · IT-33·34 | 가시성 2초인 큐와 워커 두 개로 Redis `done` 쓰기 거부, 워커 재시작, 상태 만료와 재수신을 시험했습니다. 태스크 호출과 외부 기록은 각각 1회였고 ACK 후 원본이 사라졌습니다. 출력 하나를 읽을 수 없게 했을 때는 완료 기록과 URL을 남기지 않았습니다. |
+| [T-018 · #2](https://github.com/ngee044/yirang-taskforge/issues/2) · IT-35·36 | 언어마다 확정 거절 2종, 발행 확인 불가 8종, 발행 후 응답 유실 및 워커 선완료 2종을 검사했습니다. 거절 두 건만 500으로 종결했고 나머지는 원래 ID로 완료했습니다. 같은 키의 동시 요청 15건은 하나의 ID·URL 세트를 받았고 다른 본문은 409였습니다. Redis AOF 정상 재시작 후 다른 API로 재요청해 최초 URL을 다시 사용했습니다. |
+| [T-019 · #4](https://github.com/ngee044/yirang-taskforge/issues/4) · IT-37 | 연결·소켓·기동 예산을 각각 300·500·2,500ms로 설정했습니다. Redis 정지 중 읽기 장애 관측 0.57초, SIGTERM 후 종료 0.72초, 별도 워커 기동 실패 1.76초였습니다. 수동으로 태스크 종료 직전 Redis를 멈췄을 때 완료 쓰기 오류까지 1.231초, 종료까지 신호 후 0.666초가 걸렸습니다. 복구 후 `done`·ACK와 호출·외부 기록 각 1회를 확인했습니다. Docker 제어·관찰 시간 포함입니다. |
+| [T-020 · #3](https://github.com/ngee044/yirang-taskforge/issues/3) · IT-38·39 | 청크 전송, UTF-8 오류, ASCII·한글·이모지 파일명과 출력 접미사, 본문 65,536바이트, 파일 32개, 인자 64개 경계를 검사했습니다. `30`·`30.0`·`3e1`이 모두 정수 30으로 전송됐습니다. 언어마다 FIFO 본문 5개씩 총 15개를 대조했습니다. |
+| [T-021 · #1](https://github.com/ngee044/yirang-taskforge/issues/1) · IT-40–42 | 각 API에서 A의 업로드를 20초 넘게 미룬 동안 두 번 PUT한 B가 같은 그룹에서 먼저 1회 완료됐습니다. 45초 기한 만료 후 부분 입력의 실패·정리를 확인했습니다. 수동으로 `451fadd` 이미지와 새 이미지를 교체하며 워커 우선 배포, API 우선 롤백, 대기 작업 소진을 포함한 6단계에서 세 API의 202·PUT·조회·결과 다운로드 18건을 확인했습니다. |
 
-Compose E2E는 정상 6개 검사×API 3종과 미등록 태스크 최종 failed 1개입니다. 오류 입력 전체·중간 running 상태·실 AWS 검증을 포함한다고 확대하지 않습니다. 세부 케이스는 [STP](STP.md), 요구사항 매핑은 [RTM](RTM.md)을 따릅니다.
+### 추가 장애 주입과 계약 호환성
 
-## 4. 독립 검증과 로그
+- 서비스 오류 코드가 없는 HTTP 400을 **발행 거절로 잘못 판정**하는 경우가 있었습니다. `9912846`에서 세 API에 빈 응답·오류 코드 누락 등을 조합한 8종씩 총 24건을 보냈습니다. 모두 202와 원래의 `queued` 상태, 발행 대기 1건, 요청 키 1건을 유지했습니다. 워커 송신에 `MessageId` 없는 200 `{}` 응답만 돌려주는 별도 시험에서는 발행 기한을 8초로 줄여 3회 시도 후 `queue delivery unconfirmed`로 종결하는지 확인했습니다.
+- `0511dd2`에서 워커 두 개에 **HEAD·SendMessage·DELETE 503**을 주입했습니다. 기한 안에 올라온 객체는 조회가 늦어져도 한 번 발행했습니다. 동일 ID 재시도 성공, 발행 기한과 확인 유예 경과 시 실패, 삭제 재시도 후 정리까지 5건이 통과했습니다. IT-10·13·25에서는 입력 누락 후 첫 DLQ 파일을 지웠을 때 다운로드 12회, 대기 1,393·2,715·5,188ms, `retry_count=4`와 정리를 확인했습니다. IT-15에서 늦은 업로드가 첫 재시도에 성공했습니다.
+- `9912846`의 IT-11·12에서 **Redis 정지 중** 세 API의 접수·작업 조회·카탈로그 조회는 2.003–2.017초에 500을 반환했습니다. LocalStack만 정지하면 입력 없는 작업은 2.010–5.002초에 202로 접수됐고 재개 후 종결돼 대기 기록이 제거됐습니다. 둘 다 정지하면 `/readyz`는 503(외부 왕복 3.005–3.014초), `/healthz`는 200이었습니다. `0511dd2`의 IT-22에서는 실행 중 SIGTERM 후 3.05초에 `done`·빈 큐, 백오프 중 SIGTERM 후 0.10초에 `queued`·재발행 1건을 남기고 각각 종료 코드 0이었습니다.
+- 가시성 2초인 큐에서 태스크 실행을 보류한 채 **첫 워커에 SIGTERM**을 보냈습니다. 2.885초 후 두 번째 워커의 재수신과 임대 충돌을 확인한 뒤 태스크를 재개했습니다. 첫 워커는 신호 후 3.034초에 정상 종료했습니다. `done`·원본 삭제·임대 해제, 호출과 외부 기록 각 1회, 두 워커 종료 코드 0을 확인했습니다(`9912846`, IT-22·34·37).
+- `0511dd2`에서 IT-08·09·19를 재실행했습니다. 잘못된 스키마 5건에서 각각 실패 사유를 기록했고, 무효 ID에는 상태를 쓰지 않았으며 작업 영역 밖의 표식 파일을 보존했습니다. 재발행 거절 시 `retry_count=1`로 종결하고 DLQ를 정리했습니다. IT-29의 결과 파일명·내용 18건도 일치했습니다.
+- `9912846`에서 IT-29의 **증분 빌드**를 다시 시험했습니다. `build/out`의 태스크 두 개와 설정 복사본만 임시 내용으로 바꾼 뒤 `cmake --build build --target TaskForgeWorker`를 실행했습니다. 실행 파일의 수정 시각과 inode를 유지한 채 세 파일이 원본과 일치했고 CTest 5개가 통과했습니다.
+- 기존 클라이언트의 **202·PUT·조회 순서**와 작업 상태 이름을 유지했습니다. [계약 A·B](API.md)의 새 한도는 예전에 수락했던 일부 입력을 거부합니다. 본문 크기 초과는 413, 잘못된 UTF-8은 400, 필드 오류는 Go·JS 400, Python 422입니다. 미정의 필드는 Go·Python이 무시하고 JS가 거부합니다. 저장소에 비교 가능한 proto·OpenAPI·AsyncAPI 파일이 없어 구현, 실제 응답과 큐 본문으로 대조했습니다.
 
-최종 문서 독립 감사는 문서 22종·README 2종을 대상으로 통과했습니다. 요구사항 31개, 테스트 케이스 41개, 정·역방향 추적 관계 72쌍이 일치하며, 명시 코드 참조 130개의 경로·행 범위와 문서 링크·JSON 예제에 오류가 없습니다.
+[RTM](RTM.md)의 요구사항 31개 중 27개와 [STP](STP.md)의 논리 시험 53개를 양방향 128쌍으로 대조했습니다. 나머지 4개는 제약사항으로 정적 확인·빌드·통합 근거를 따로 명시했습니다. 시정 이력은 [SPR](SPR.md)에 있습니다.
 
-코드·구조·보안 리뷰와 수정 뒤 더블체크를 통과했습니다. 별도 C++ verifier는 `8003716` 빌드·CTest 5개를 실행했고, `21888c7` CMake 보완을 재리뷰했습니다. TypeScript 전용 역할은 새 검증 세션에서 설치 지침을 명시적으로 적용하여 macOS와 Linux Node22로 수행했습니다. 이 문서는 로컬·컨테이너 검증 결과를 기록하며 원격 실행 이력은 [저장소 Actions](https://github.com/ngee044/yirang-taskforge/actions/workflows/gates.yml)에서 확인합니다. CI는 Go/Python/JS/Compose 4개 잡과 포맷·CTest·복구 게이트를 정의합니다.
+## 5. 한계와 미실행 항목
 
-| 로컬 임시 로그 | 내용 |
-|---|---|
-| `/tmp/ytf-final-ctest.log`, `/tmp/ytf-independent-ctest.log` | CTest 5개 PASS |
-| `/tmp/ytf-independent-cpp-build.log` | 독립 C++ 빌드 |
-| `/tmp/ytf-final-worker-build.log` | Linux 이미지 빌드·CTest |
-| `/tmp/ytf-final-e2e.log` | E2E 19/0 |
-| `/tmp/ytf-final-go-tests.json` | `21888c7` Go race 결과·최상위/하위 건수 |
-| `/tmp/ytf-final-worker-recovery.log` | 장애 복구 4그룹 PASS |
-
-임시 로그는 영구 저장소 산출물이 아닙니다. 재현 명령과 케이스 구현이 저장소의 재검증 근거입니다.
-
-## 5. 잔여·미실행 범위
-
-- 워커 Redis I/O timeout은 체크아웃 CppToolkit API에 없어 NFR-REL-02 미충족입니다. 기동/종료가 모든 원격 스톨에서 유계라는 보장은 없습니다.
-- SQS/Redis/파일은 원자적 트랜잭션이 아니며 실행 후 done 저장 실패 시 재실행될 수 있습니다. exactly-once를 보장하지 않습니다.
-- C++ 구현·시험은 POSIX를 사용합니다. macOS·Linux는 위 범위로 검증했고 Windows 빌드/동작은 지원하지 않습니다. 실 AWS IAM·대용량/부하·장기 실행 중 종료는 미검증입니다.
-- Python lock/mypy, Go 추가 린터·취약점 검사, JS npm audit 등 미도입 규약은 PASS로 표기하지 않습니다. CI의 Go 1.24/Python 3.12 결과는 원격 Actions 실행 이력에서 별도로 확인합니다.
-- 기존 CMake CMP0167 경고 3건(툴킷 2·Main 1)과 macOS 정적 라이브러리 중복 링크 경고는 남습니다. 새 Tests 경고는 CONFIG 보완으로 제거했으며 컴파일 에러는 없습니다.
-- 수동 계획의 미실행 항목은 STP에서 유지합니다. 자동화된 부분 시험을 전체 장애 시나리오 PASS로 확대하지 않습니다.
+- LocalStack과 격리 Redis에서 검증했습니다. 실 AWS의 IAM·보관 규칙 실제 만료, 장기 부하, 저장 장치 손실, Windows는 확인하지 않았습니다. C++ 구현은 POSIX에 의존합니다.
+- S3 완료 기록 저장 전 장애나 보관 기간 경과 후에는 태스크가 다시 실행될 수 있습니다. 외부 효과를 남기는 태스크는 `TASKFORGE_JOB_ID`로 중복을 막아야 합니다. Redis 소켓 제한은 DNS와 전체 작업 경과 시간의 상한을 보장하지 않습니다.
+- 입력 길이 비교로 같은 길이의 내용 손상까지 검출할 수 없습니다. macOS에서 기존 CMake CMP0167 경고 3건이 있었고 링크 단계에서 정적 라이브러리 중복 경고가 관찰됐습니다.
+- Python 잠금 파일·mypy, Go 추가 린터, CI의 독립 `npm audit` 단계는 미도입입니다.
 
 ## 변경 이력
 
@@ -87,3 +105,5 @@ Compose E2E는 정상 6개 검사×API 3종과 미등록 태스크 최종 failed
 | 1.0.0–1.7.0 | 이전 판 | 초기 작성 및 누적 검증 기록 |
 | 2.0.0 | 2026-11-07 | 누적 반박·미커밋 기록을 현재 기준선 결과로 대체; 과거 실측은 현재 PASS 근거에서 제외 |
 | 2.1.0 | 2026-11-07 | 최종 로컬·독립 검증 명령/환경/등록·실행·PASS를 기록하고 미지원·미검증 분리 |
+| 2.2.0 | 2026-12-23 | 5회 검증과 시정, 독립 리뷰 후 재현, 언어별 실행 및 복구 결과 반영 |
+| 2.3.0 | 2026-12-23 | 설계 개선 5건 적용 후 재검증, 전환·롤백, 장애 주입 결과와 보장 범위 반영 |

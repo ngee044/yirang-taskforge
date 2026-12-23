@@ -2,6 +2,7 @@ import 'reflect-metadata';
 
 import { Logger, ValidationPipe } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
+import { NestExpressApplication } from '@nestjs/platform-express';
 
 import { AppModule } from './app.module';
 import { DomainExceptionFilter } from './common/domain-exception.filter';
@@ -11,7 +12,11 @@ async function bootstrap(): Promise<void> {
   const config = loadConfiguration();
   validateRequired(config);
 
-  const app = await NestFactory.create(AppModule);
+  const app = await NestFactory.create<NestExpressApplication>(AppModule, {
+    bodyParser: false,
+    rawBody: true,
+  });
+  app.useBodyParser('json', { limit: 65536 });
 
   app.useGlobalPipes(
     new ValidationPipe({

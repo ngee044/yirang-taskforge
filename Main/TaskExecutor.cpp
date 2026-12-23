@@ -4,6 +4,7 @@
 
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/steady_timer.hpp>
+#include <boost/process/v2/environment.hpp>
 #include <boost/process/v2/process.hpp>
 #include <boost/process/v2/stdio.hpp>
 
@@ -71,7 +72,8 @@ auto TaskExecutor::execute(const TaskDefinition& task,
 						   const std::filesystem::path& inputs_dir,
 						   const std::filesystem::path& outputs_dir,
 						   const std::filesystem::path& stdout_path,
-						   int timeout_sec) -> std::expected<TaskExecutionResult, std::string>
+						   int64_t timeout_sec,
+						   const std::string& job_id) -> std::expected<TaskExecutionResult, std::string>
 {
 	auto executable_path = resolve_executable(task.executable);
 
@@ -81,12 +83,7 @@ auto TaskExecutor::execute(const TaskDefinition& task,
 		return std::unexpected(std::format("task executable not found: {}", executable_path.string()));
 	}
 
-	int effective_timeout = (timeout_sec > 0) ? timeout_sec : default_timeout_sec_;
-	if (effective_timeout > default_timeout_sec_)
-	{
-		// 요청이 지정한 타임아웃은 워커 설정값을 상한으로 제한합니다
-		effective_timeout = default_timeout_sec_;
-	}
+	auto effective_timeout = timeout_sec > 0 && timeout_sec < default_timeout_sec_ ? timeout_sec : default_timeout_sec_;
 
 	std::FILE* stdout_file = std::fopen(stdout_path.string().c_str(), "w");
 	if (stdout_file == nullptr)
@@ -106,9 +103,21 @@ auto TaskExecutor::execute(const TaskDefinition& task,
 
 	try
 	{
+		// 프로세스 전체 환경은 바꾸지 않고 태스크별 실행 식별자를 전달합니다.
+		namespace bp = boost::process::v2;
+		std::vector<bp::environment::key_value_pair> environment;
+		for (auto item : bp::environment::current())
+		{
+			if (item.key().string() != "TASKFORGE_JOB_ID")
+			{
+				environment.emplace_back(item);
+			}
+		}
+		environment.emplace_back(std::format("TASKFORGE_JOB_ID={}", job_id));
 		boost::asio::io_context io_context;
 		boost::process::v2::process process(io_context, executable_path.string(), process_arguments,
-											boost::process::v2::process_stdio{ nullptr, stdout_file, stdout_file }, TaskProcessGroup{});
+											boost::process::v2::process_stdio{ nullptr, stdout_file, stdout_file }, bp::process_environment(environment),
+											TaskProcessGroup{});
 
 		boost::asio::steady_timer timeout_timer(io_context);
 		timeout_timer.expires_after(std::chrono::seconds(effective_timeout));

@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/ngee044/yirang-taskforge/Interface/golang/internal/domain"
 )
 
 type fakeS3 struct {
@@ -22,29 +24,35 @@ func (f *fakeS3) PresignPut(_ context.Context, key string, _ time.Duration) (str
 func (f *fakeS3) Bucket() string { return "test-bucket" }
 
 type fakeQueue struct {
-	bodies []string
-	groups []string
-	err    error
-	calls  *[]string
+	bodies    []string
+	groups    []string
+	ids       []string
+	ambiguous bool
+	err       error
+	calls     *[]string
 }
 
-func (f *fakeQueue) Enqueue(_ context.Context, body, group string) error {
+func (f *fakeQueue) Enqueue(_ context.Context, body, group, jobID string) (bool, error) {
 	if f.calls != nil {
 		*f.calls = append(*f.calls, "enqueue")
 	}
 	if f.err != nil {
-		return f.err
+		return false, f.err
 	}
 	f.bodies = append(f.bodies, body)
 	f.groups = append(f.groups, group)
-	return nil
+	f.ids = append(f.ids, jobID)
+	return !f.ambiguous, nil
 }
 
 type fakeStore struct {
-	values map[string]string
-	getErr error
-	setErr error
-	calls  *[]string
+	values    map[string]string
+	job       domain.Admission
+	finished  bool
+	finishErr error
+	getErr    error
+	setErr    error
+	calls     *[]string
 }
 
 func newFakeStore() *fakeStore {
@@ -59,15 +67,33 @@ func (f *fakeStore) Get(_ context.Context, key string) (string, bool, error) {
 	return value, ok, nil
 }
 
-func (f *fakeStore) Set(_ context.Context, key, value string, _ time.Duration) error {
+func (f *fakeStore) Reserve(_ context.Context, job domain.Admission) (string, error) {
 	if f.calls != nil {
-		*f.calls = append(*f.calls, "set")
+		*f.calls = append(*f.calls, "reserve")
 	}
 	if f.setErr != nil {
-		return f.setErr
+		return "", f.setErr
 	}
-	f.values[key] = value
-	return nil
+	if job.RequestKey != "" && f.job.RequestKey == job.RequestKey {
+		return f.job.Replay, nil
+	}
+	f.job = job
+	f.values[job.JobID] = job.Status
+	return "", nil
+}
+
+func (f *fakeStore) Finish(_ context.Context, job domain.Admission, failure string) (bool, error) {
+	if f.finishErr != nil {
+		return false, f.finishErr
+	}
+	f.finished = true
+	if f.calls != nil {
+		*f.calls = append(*f.calls, "finish")
+	}
+	if failure != "" {
+		f.values[job.JobID] = failure
+	}
+	return true, nil
 }
 
 func newService(s3 *fakeS3, queue *fakeQueue, store *fakeStore) *JobService {
@@ -107,19 +133,19 @@ func TestCreateJobBuildsContractMessage(t *testing.T) {
 	if !reflect.DeepEqual(s3.keys, wantKeys) {
 		t.Errorf("presigned keys = %v, want %v", s3.keys, wantKeys)
 	}
-	if !reflect.DeepEqual(calls, []string{"set", "enqueue"}) {
-		t.Errorf("remote call order = %v, want [set enqueue]", calls)
+	if !reflect.DeepEqual(calls, []string{"reserve"}) || len(queue.bodies) != 0 {
+		t.Fatalf("must wait for all inputs, got %v", calls)
 	}
-
-	if len(queue.bodies) != 1 {
-		t.Fatalf("expected 1 queue message, got %d", len(queue.bodies))
+	var pending struct {
+		Body        string
+		GroupID     string `json:"group_id"`
+		UploadUntil int64  `json:"upload_until"`
 	}
-	if queue.groups[0] != "request" {
-		t.Errorf("message group must be request, got %s", queue.groups[0])
+	if err := json.Unmarshal([]byte(store.job.Pending), &pending); err != nil || pending.GroupID != "request" || pending.UploadUntil <= time.Now().Unix() {
+		t.Fatalf("pending dispatch %v: %v", pending, err)
 	}
-
 	var message map[string]any
-	if err := json.Unmarshal([]byte(queue.bodies[0]), &message); err != nil {
+	if err := json.Unmarshal([]byte(pending.Body), &message); err != nil {
 		t.Fatalf("queue message is not JSON: %v", err)
 	}
 
@@ -167,11 +193,55 @@ func TestCreateJobBuildsContractMessage(t *testing.T) {
 }
 
 func TestCreateJobQueueFailure(t *testing.T) {
-	svc := newService(&fakeS3{}, &fakeQueue{err: errors.New("sqs down")}, newFakeStore())
+	store := newFakeStore()
+	svc := newService(&fakeS3{}, &fakeQueue{err: errors.New("queue rejected")}, store)
 
 	_, err := svc.CreateJob(context.Background(), CreateJobInput{TaskName: "wordcount"})
 	if err == nil {
 		t.Fatal("expected error when queue is down")
+	}
+	if !store.finished || !strings.Contains(store.values[store.job.JobID], `"status":"failed"`) {
+		t.Fatalf("queue rejection left orphan %v", store.values)
+	}
+}
+
+func TestIdempotentAdmission(t *testing.T) {
+	var calls []string
+	store := newFakeStore()
+	store.calls = &calls
+	queue := &fakeQueue{calls: &calls}
+	svc := newService(&fakeS3{}, queue, store)
+	in := CreateJobInput{TaskName: "wordcount", RequestKey: "test"}
+	result, err := svc.CreateJob(context.Background(), in)
+	if err != nil || !reflect.DeepEqual(calls, []string{"reserve", "enqueue", "finish"}) || !reflect.DeepEqual(queue.ids, []string{result.JobID}) {
+		t.Fatalf("order or deduplication ID %v %v: %v", calls, queue.ids, err)
+	}
+	retry, err := svc.CreateJob(context.Background(), in)
+	if err != nil || !reflect.DeepEqual(result, retry) || len(queue.ids) != 1 {
+		t.Fatalf("retry %v, %v", retry, err)
+	}
+	in.TimeoutSec = 5
+	if _, err := svc.CreateJob(context.Background(), in); !errors.Is(err, ErrConflict) || len(queue.ids) != 1 {
+		t.Fatalf("key conflict %v", err)
+	}
+}
+
+func TestRejectionWithUnconfirmedWriteKeepsJobID(t *testing.T) {
+	store := newFakeStore()
+	store.finishErr = context.DeadlineExceeded
+	svc := newService(&fakeS3{}, &fakeQueue{err: errors.New("rejected")}, store)
+	result, err := svc.CreateJob(context.Background(), CreateJobInput{TaskName: "wordcount"})
+	if err != nil || result.JobID != store.job.JobID || store.finished {
+		t.Fatalf("reservation missing: %v", err)
+	}
+}
+
+func TestUnconfirmedJobRemainsRecoverable(t *testing.T) {
+	store := newFakeStore()
+	svc := newService(&fakeS3{}, &fakeQueue{ambiguous: true}, store)
+	result, err := svc.CreateJob(context.Background(), CreateJobInput{TaskName: "wordcount"})
+	if err != nil || store.finished || store.job.JobID != result.JobID || store.job.Pending == "" {
+		t.Fatalf("outbox lost: %v", err)
 	}
 }
 

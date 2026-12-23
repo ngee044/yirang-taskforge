@@ -8,11 +8,13 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <thread>
 
 #include <pthread.h>
+#include <sys/resource.h>
 
 namespace
 {
@@ -54,21 +56,76 @@ namespace
 				  R"({"job_id":"test-job","mode":"execute","task":{"name":"wordcount","arguments":[],"timeout_sec":30},"download_s3":[],"output_prefix":"jobs/test-job/outputs/"})")
 				  .as_object();
 		require(MessageValidation::validate_request(message).has_value(), "valid request rejected");
-		for (const auto& job_id : { std::string("../escape"), std::string("a/b"), std::string(""), std::string(65, 'a') })
+		for (const auto& job_id : { std::string("../escape"), std::string("a/b"), std::string(""), std::string(65, 'a'), std::string("task_catalog") })
 		{
 			auto invalid = message;
 			invalid["job_id"] = job_id;
 			require(!MessageValidation::validate_request(invalid), "unsafe job_id accepted");
 		}
 		auto invalid = message;
+		invalid["output_prefix"] = "taskforge/receipts/";
+		require(!MessageValidation::validate_request(invalid), "reserved receipt path accepted as task output");
+		invalid = message;
+		invalid["task"].as_object()["name"] = boost::json::parse(R"("wordcount\u0000other")");
+		require(!MessageValidation::validate_request(invalid), "truncated task name accepted");
+		invalid = message;
+		invalid["task"].as_object()["arguments"] = boost::json::parse(R"(["before\u0000after"])");
+		require(!MessageValidation::validate_request(invalid), "truncated argument accepted");
+		invalid = message;
 		invalid["task"].as_object()["arguments"] = boost::json::array{ 1 };
 		require(!MessageValidation::validate_request(invalid), "non-string argument accepted");
 		invalid = message;
 		invalid["task"].as_object()["timeout_sec"] = nullptr;
 		require(!MessageValidation::validate_request(invalid), "null queue timeout accepted");
+		for (const auto& count : { "-1", "1.5", "null", "2147483647", "4294967296" })
+		{
+			invalid = message;
+			invalid["dlq_try_count"] = boost::json::parse(count);
+			require(!MessageValidation::validate_request(invalid), "invalid retry count accepted");
+		}
 		invalid = message;
 		invalid["download_s3"] = boost::json::array{ boost::json::object{ { "key", "file" }, { "method", "GET" } } };
 		require(!MessageValidation::validate_request(invalid), "download without bucket accepted");
+
+		auto input = boost::json::object{ { "bucket", "inputs" }, { "key", "a/file" }, { "method", "GET" } };
+		message["download_s3"] = boost::json::array{ input };
+		require(MessageValidation::validate_request(message).has_value(), "valid download rejected");
+		auto bounded = message;
+		auto& files = bounded["download_s3"].as_array();
+		files[0].as_object()["key"] = std::string(241, 'a');
+		require(MessageValidation::validate_request(bounded).has_value(), "wordcount boundary rejected");
+		files[0].as_object()["key"] = std::string(242, 'a');
+		require(!MessageValidation::validate_request(bounded), "wordcount suffix omitted from filename limit");
+		bounded["task"].as_object()["name"] = "checksum";
+		files[0].as_object()["key"] = std::string(244, 'a');
+		require(MessageValidation::validate_request(bounded).has_value(), "checksum boundary rejected");
+		files[0].as_object()["key"] = std::string(245, 'a');
+		require(!MessageValidation::validate_request(bounded), "checksum suffix omitted from filename limit");
+		files.clear();
+		for (int i = 0; i < 33; ++i)
+		{
+			auto file = input;
+			file["key"] = std::to_string(i);
+			files.push_back(file);
+		}
+		require(!MessageValidation::validate_request(bounded), "too many inputs");
+		files.pop_back();
+		auto& args = bounded["task"].as_object()["arguments"].as_array();
+		args.resize(64, "");
+		require(MessageValidation::validate_request(bounded).has_value(), "maximum cardinality rejected");
+		args.push_back("");
+		require(!MessageValidation::validate_request(bounded), "too many arguments");
+
+		for (const auto& key : { "a/", "a/.", "a/..", "b/file" })
+		{
+			invalid = message;
+			input["key"] = key;
+			invalid["download_s3"].as_array().push_back(input);
+			require(!MessageValidation::validate_request(invalid), "invalid or duplicate local filename accepted");
+		}
+		invalid = message;
+		invalid["download_s3"].as_array()[0].as_object()["key"] = boost::json::parse(R"("a/file\u0000x")");
+		require(!MessageValidation::validate_request(invalid), "truncated object key accepted");
 	}
 
 	auto test_dlq(void) -> void
@@ -89,6 +146,23 @@ namespace
 		std::ofstream(directory.path() / "not-a-directory") << "file";
 		TaskDLQ unavailable((directory.path() / "not-a-directory").string(), 3);
 		require(!unavailable.record_failure("job", "{}", "failure", 0), "unwritable DLQ reported success");
+		require(!dlq.record_failure("overflow", "{}", "failure", std::numeric_limits<int>::max()), "inbound count overflowed");
+		std::ofstream(directory.path() / "job.json") << R"({"try_count":4294967296})";
+		require(!dlq.record_failure("job", "{}", "failure", 0), "cached count overflowed");
+
+		// 이 CTest 프로세스에서만 파일을 열 수 있지만 한 바이트도 기록할 수 없게 합니다.
+		rlimit original{};
+		require(::getrlimit(RLIMIT_FSIZE, &original) == 0, "cannot read file size limit");
+		auto limit = original;
+		limit.rlim_cur = 0;
+		auto previous = std::signal(SIGXFSZ, SIG_IGN);
+		require(previous != SIG_ERR, "cannot ignore SIGXFSZ");
+		require(::setrlimit(RLIMIT_FSIZE, &limit) == 0, "cannot limit file size");
+		auto failed = dlq.record_failure("full", "{}", "failure", 0);
+		require(::setrlimit(RLIMIT_FSIZE, &original) == 0, "cannot restore file size limit");
+		require(std::signal(SIGXFSZ, previous) != SIG_ERR, "cannot restore SIGXFSZ");
+		require(!failed, "failed DLQ write reported success");
+		require(std::filesystem::exists(directory.path() / "full.json"), "DLQ file was never opened");
 	}
 
 	auto test_executor(void) -> void
@@ -101,14 +175,15 @@ namespace
 		auto script = directory.path() / "task.sh";
 		std::ofstream(script) << "#!/bin/sh\n"
 								 "case \"$3\" in\n"
-								 "ok) cat \"$1/payload.txt\" ;;\n"
+								 "ok) test \"$TASKFORGE_JOB_ID\" = task-id || exit 2; cat \"$1/payload.txt\" ;;\n"
 								 "fail) exit 7 ;;\n"
+								 "long) sleep 4 ;;\n"
 								 "signal) kill -TERM $$; echo signal-was-blocked ;;\n"
 								 "timeout) (sleep 2; echo survived > \"$2/descendant.txt\") & wait ;;\n"
 								 "esac\n";
 		std::filesystem::permissions(script, std::filesystem::perms::owner_all);
 		TaskDefinition definition{ "test", script.string(), "test fixture" };
-		TaskExecutor executor({ definition }, directory.path().string(), 1);
+		TaskExecutor executor({ definition }, directory.path().string(), 5);
 		require(executor.find_task("test").has_value() && !executor.find_task("unknown"), "whitelist lookup failed");
 		std::string payload;
 		for (int index = 0; index < 700; ++index)
@@ -116,10 +191,10 @@ namespace
 			payload += "界";
 		}
 		std::ofstream(inputs / "payload.txt") << payload;
-		auto normal = executor.execute(definition, { "ok" }, inputs, outputs, directory.path() / "stdout", 0);
+		auto normal = executor.execute(definition, { "ok" }, inputs, outputs, directory.path() / "stdout", 0, "task-id");
 		require(normal && normal.value().exit_code == 0, "normal task failed");
 		require(normal.value().stdout_tail == payload.substr(54), "UTF-8 tail boundary is invalid");
-		auto failure = executor.execute(definition, { "fail" }, inputs, outputs, directory.path() / "stdout", 0);
+		auto failure = executor.execute(definition, { "fail" }, inputs, outputs, directory.path() / "stdout", 0, "task-id");
 		require(failure && failure.value().exit_code == 7, "nonzero task exit was lost");
 
 		sigset_t signals;
@@ -127,16 +202,21 @@ namespace
 		sigemptyset(&signals);
 		sigaddset(&signals, SIGTERM);
 		require(pthread_sigmask(SIG_BLOCK, &signals, &previous) == 0, "cannot block test signal");
-		auto signaled = executor.execute(definition, { "signal" }, inputs, outputs, directory.path() / "stdout", 0);
+		auto signaled = executor.execute(definition, { "signal" }, inputs, outputs, directory.path() / "stdout", 0, "task-id");
 		require(pthread_sigmask(SIG_SETMASK, &previous, nullptr) == 0, "cannot restore test signal mask");
 		require(signaled && signaled.value().exit_code != 0 && signaled.value().stdout_tail.empty(), "worker signal mask leaked into task");
 
+		TaskExecutor short_timeout({ definition }, directory.path().string(), 1);
 		auto started = std::chrono::steady_clock::now();
-		auto timed = executor.execute(definition, { "timeout" }, inputs, outputs, directory.path() / "stdout", 30);
+		auto timed = short_timeout.execute(definition, { "timeout" }, inputs, outputs, directory.path() / "stdout", 30, "task-id");
 		require(!timed && timed.error().find("timed out after 1 seconds") != std::string::npos, "timeout was not capped");
 		require(std::chrono::steady_clock::now() - started < std::chrono::seconds(3), "timeout did not bound task execution");
 		std::this_thread::sleep_for(std::chrono::seconds(2));
 		require(!std::filesystem::exists(outputs / "descendant.txt"), "descendant survived timeout");
+
+		TaskExecutor capped({ definition }, directory.path().string(), 2);
+		auto large = capped.execute(definition, { "long" }, inputs, outputs, directory.path() / "stdout", 4294967297LL, "task-id");
+		require(!large && large.error().find("timed out after 2 seconds") != std::string::npos, "timeout narrowed before applying the cap");
 	}
 }
 

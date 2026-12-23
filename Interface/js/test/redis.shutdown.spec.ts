@@ -33,11 +33,20 @@ describe('Redis shutdown', () => {
       await release.promise;
       return 'pending';
     });
-    const write = jest.spyOn(redis, 'set').mockImplementation(() => {
+    const job = {
+      jobId: 'job',
+      status: 'queued',
+      pending: 'body',
+      dueMs: 0,
+      ttl: 60,
+      requestKey: '',
+      replay: '',
+    };
+    const write = jest.spyOn(redis, 'finish').mockImplementation(() => {
       if (quit.mock.calls.length > 0) {
         return Promise.reject(new Error('Redis was closed before the request finished'));
       }
-      return Promise.resolve();
+      return Promise.resolve(true);
     });
 
     @Controller()
@@ -47,7 +56,7 @@ describe('Redis shutdown', () => {
       @Post('pending')
       async save(): Promise<{ saved: boolean }> {
         await this.store.get('job');
-        await this.store.set('job', 'done', 60);
+        await this.store.finish(job, '');
         return { saved: true };
       }
     }
@@ -79,7 +88,7 @@ describe('Redis shutdown', () => {
       expect(response.status).toBe(201);
       expect(await response.json()).toEqual({ saved: true });
       await closing;
-      expect(write).toHaveBeenCalledWith('job', 'done', 60);
+      expect(write).toHaveBeenCalledWith(job, '');
       expect(quit).toHaveBeenCalledTimes(1);
     } finally {
       release.resolve();

@@ -41,8 +41,8 @@ jobs:
         with:
           python-version: '3.12'
       - run: pip install -e '.[dev]'
-      - run: ruff check . ../../Tests/worker_recovery_test.py
-      - run: ruff format --check . ../../Tests/worker_recovery_test.py
+      - run: ruff check . ../../Tests/*.py
+      - run: ruff format --check . ../../Tests/*.py
       - run: pytest -q
 
   js:
@@ -88,6 +88,8 @@ jobs:
         run: bash docker/scripts/e2e_test.sh
       - name: Redis failure and SQS redelivery
         run: python3 Tests/worker_recovery_test.py
+      - name: API admission, upload readiness and queue recovery
+        run: python3 Tests/dispatch_test.py
       - name: worker logs on failure
         if: failure()
         run: docker compose -f docker/docker-compose.yml logs --tail 200

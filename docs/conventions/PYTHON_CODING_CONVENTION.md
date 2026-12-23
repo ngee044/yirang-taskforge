@@ -3,16 +3,16 @@
 | 항목 | 내용 |
 |---|---|
 | 문서 ID | YTF-CONV-PY-001 |
-| 버전 | 1.2.0 |
+| 버전 | 1.2.1 |
 | 기준 표준 | 프로젝트 코드 규약; 체크아웃 설정·API 확인 |
 | 작성일 | 2026-11-07 (현행화 판) |
-| 최종 수정일 | 2026-11-07 |
+| 최종 수정일 | 2026-12-23 |
 | 상태 | Active — 사용자 승인 여부를 뜻하지 않음 |
-| 대상 커밋 | `21888c7` |
+| 대상 커밋 | `9912846` |
 
 ## 현재 적용 상태
 
-대상은 `Interface/python/src/app`과 `tests`입니다. `pyproject.toml:5` 최소 Python 3.11, Docker/CI는 3.12입니다. 현재 도구는 pip 기반 설치·ruff·pytest이며 CI는 lint·format·pytest를 실행합니다. `Tests/worker_recovery_test.py`도 Interface/python 작업 디렉터리에서 같은 Ruff 설정으로 검사합니다. mypy strict·lockfile·uv/poetry·pre-commit·취약점 검사 규약은 미도입으로 남아 있으며 검사 통과로 간주하지 않습니다. ruff 실제 line-length는 120, select에는 ASYNC가 없습니다. 아래 도입 예시 설정과 실물을 구분합니다. SQLAlchemy/Alembic·gRPC·OpenTelemetry 예시는 해당 기술을 채택할 때만 적용합니다.
+대상은 `Interface/python/src/app`과 `tests`입니다. `pyproject.toml:5` 최소 Python 3.11, Docker/CI는 3.12입니다. 현재 도구는 pip 기반 설치·ruff·pytest이며 CI는 lint·format·pytest를 실행합니다. 워커 복구 및 발행 계약을 확인하는 `Tests/*.py`도 Interface/python 작업 디렉터리에서 같은 Ruff 설정으로 검사합니다. mypy strict·lockfile·uv/poetry·pre-commit·취약점 검사 규약은 미도입으로 남아 있으며 검사 통과로 간주하지 않습니다. ruff 실제 line-length는 120, select에는 ASYNC가 없습니다. 아래 도입 예시 설정과 실물을 구분합니다. SQLAlchemy/Alembic·gRPC·OpenTelemetry 예시는 해당 기술을 채택할 때만 적용합니다.
 
 Python 3.11+ 기반 REST API 프로젝트의 코드 일관성·타입 안정성·유지보수성을 확보하기 위한 규약입니다. FastAPI + Pydantic v2를 기준으로 하며, 이 저장소의 Python API에 적용합니다.
 
@@ -552,7 +552,7 @@ async def get_current_user(token: str = Depends(oauth2_scheme)) -> User:
 - at-least-once 메시지는 멱등성을 검토합니다. FIFO dedup이나 실패 기록만으로 exactly-once를 주장하지 않습니다.
 - `/healthz`·`/readyz`와 graceful shutdown을 구현합니다. 종료 중 처리할 요청이 쓰는 의존성을 먼저 닫지 않습니다.
 - 외부 응답에는 내부 예외를 노출하지 않고 경계에서 한 번 로깅합니다.
-- outbox/saga·gRPC·OpenTelemetry·JWT/mTLS 등은 현재 미도입입니다. 해당 기술을 채택할 때 계약·실패 모델·소유권·추적 전파·보안 요구를 먼저 문서화하고 언어별 공식 API를 확인합니다.
+- API는 Redis 스크립트 한 번으로 초기 `queued` 상태와 발행 대기 기록을 함께 저장하며 워커가 미확인 발행을 복구합니다([계약 C](../API.md)). 별도 발행 저장소와 saga·gRPC·OpenTelemetry·JWT/mTLS는 사용하지 않습니다. 해당 기술을 채택할 때 계약·실패 모델·소유권·추적 전파·보안 요구를 먼저 문서화하고 언어별 공식 API를 확인합니다.
 
 ## 지양·금지 사항
 
@@ -594,3 +594,4 @@ PR 전 아래 항목을 확인합니다.
 | 초기 언어 가이드 적용판 | 이전 판 | 초기 작성 및 누적 검증 기록 |
 | 1.1.0 | 2026-11-07 | 기존 언어 규칙 유지, 실제 구조·도구 상태·미도입 요구 구분 및 잘못된 경로/API 정정 |
 | 1.2.0 | 2026-11-07 | CI format·health 회귀·공용 복구 스크립트의 Python 규약 검사 범위 반영 |
+| 1.2.1 | 2026-12-23 | Ruff 범위를 격리 복구 및 발행 검사 전체로 갱신 |

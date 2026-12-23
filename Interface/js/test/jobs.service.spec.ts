@@ -1,9 +1,9 @@
 // JobsService 계약 검증: SQS 메시지/Redis 상태 문서가 docs/API.md와 일치해야 한다.
 import { ConfigService } from '@nestjs/config';
 
-import { EnqueueError, JobNotFoundError } from '../src/common/domain-errors';
+import { EnqueueError, IdempotencyConflict, JobNotFoundError } from '../src/common/domain-errors';
 import { AppConfig } from '../src/config/configuration';
-import { RedisService } from '../src/infra/redis.service';
+import { Admission, RedisService } from '../src/infra/redis.service';
 import { S3Service } from '../src/infra/s3.service';
 import { SqsService } from '../src/infra/sqs.service';
 import { JobsService } from '../src/jobs/jobs.service';
@@ -11,7 +11,7 @@ import { JobsService } from '../src/jobs/jobs.service';
 interface FakeInfra {
   s3: Pick<S3Service, 'bucket' | 'presignPut'>;
   sqs: Pick<SqsService, 'enqueue'>;
-  redis: Pick<RedisService, 'get' | 'set'>;
+  redis: Pick<RedisService, 'get' | 'reserve' | 'finish'>;
   sentBodies: string[];
   sentGroups: string[];
   stored: Map<string, string>;
@@ -20,6 +20,8 @@ interface FakeInfra {
 
 function makeService(options?: {
   enqueueFails?: boolean;
+  unconfirmed?: boolean;
+  finishFails?: boolean;
   storeFails?: boolean;
 }): { service: JobsService } & FakeInfra {
   const sentBodies: string[] = [];
@@ -40,24 +42,34 @@ function makeService(options?: {
       }
       sentBodies.push(body);
       sentGroups.push(group);
-      return Promise.resolve();
+      return Promise.resolve(!options?.unconfirmed);
     }),
   };
 
   const redis = {
     get: jest.fn((key: string) => Promise.resolve(stored.get(key) ?? null)),
-    set: jest.fn((key: string, value: string) => {
-      calls.push('set');
-      if (options?.storeFails) {
-        return Promise.reject(new Error('store unavailable'));
-      }
-      stored.set(key, value);
-      return Promise.resolve();
+    reserve: jest.fn((job: Admission) => {
+      calls.push('reserve');
+      if (options?.storeFails) return Promise.reject(new Error('store unavailable'));
+      if (job.requestKey && stored.has(job.requestKey))
+        return Promise.resolve(stored.get(job.requestKey) ?? '');
+      stored.set(job.jobId, job.status);
+      stored.set('pending', job.pending);
+      if (job.requestKey) stored.set(job.requestKey, job.replay);
+      return Promise.resolve('');
+    }),
+    finish: jest.fn((job: Admission, failure: string) => {
+      calls.push('finish');
+      if (options?.finishFails) return Promise.reject(new Error('timeout'));
+      stored.delete('pending');
+      if (failure) stored.set(job.jobId, failure);
+      return Promise.resolve(true);
     }),
   };
 
   const config = new ConfigService<AppConfig, true>({
     redisTtlSec: 3600,
+    s3PresignTtlSec: 600,
     sqsMessageGroupId: 'request',
   });
 
@@ -81,12 +93,17 @@ describe('JobsService', () => {
     expect(result.upload_urls.every((upload) => upload.method === 'PUT')).toBe(true);
     expect(s3.presignPut).toHaveBeenNthCalledWith(1, `jobs/${result.job_id}/inputs/a.txt`);
     expect(s3.presignPut).toHaveBeenNthCalledWith(2, `jobs/${result.job_id}/inputs/b.txt`);
-    expect(calls).toEqual(['set', 'enqueue']);
-
-    expect(sentBodies).toHaveLength(1);
-    expect(sentGroups).toEqual(['request']);
-
-    const message = JSON.parse(sentBodies[0]) as Record<string, unknown>;
+    expect(calls).toEqual(['reserve']);
+    expect(sentBodies).toEqual([]);
+    expect(sentGroups).toEqual([]);
+    const pending = JSON.parse(stored.get('pending') ?? '{}') as {
+      body: string;
+      group_id: string;
+      upload_until: number;
+    };
+    expect(pending.group_id).toBe('request');
+    expect(pending.upload_until).toBeGreaterThan(0);
+    const message = JSON.parse(pending.body) as Record<string, unknown>;
     expect(message.mode).toBe('execute');
     expect(message.job_id).toBe(result.job_id);
     expect(message.task).toEqual({ name: 'wordcount', arguments: ['--verbose'], timeout_sec: 20 });
@@ -104,19 +121,43 @@ describe('JobsService', () => {
   it('omits an explicit null timeout_sec from the queue message', async () => {
     const { service, sentBodies } = makeService();
 
-    // ValidationPipe의 @IsOptional은 null을 통과시키므로 런타임에는 null이 도달한다
-    await service.createJob({ task_name: 'wordcount', timeout_sec: null as unknown as number });
+    await service.createJob({ task_name: 'wordcount', timeout_sec: null });
 
     const message = JSON.parse(sentBodies[0]) as { task: Record<string, unknown> };
     expect(message.task).toEqual({ name: 'wordcount', arguments: [] });
   });
 
   it('maps queue failure to EnqueueError', async () => {
-    const { service } = makeService({ enqueueFails: true });
+    const { service, stored } = makeService({ enqueueFails: true });
 
     await expect(service.createJob({ task_name: 'wordcount' })).rejects.toBeInstanceOf(
       EnqueueError,
     );
+    expect([...stored.values()]).toEqual([expect.stringContaining('"status":"failed"')]);
+  });
+
+  it('replays the original result and rejects key conflicts', async () => {
+    const { service, sqs, calls } = makeService();
+    const original = await service.createJob({ task_name: 'wordcount' }, 'key');
+    expect(calls).toEqual(['reserve', 'enqueue', 'finish']);
+    expect(await service.createJob({ task_name: 'wordcount' }, 'key')).toEqual(original);
+    await expect(service.createJob({ task_name: 'checksum' }, 'key')).rejects.toBeInstanceOf(
+      IdempotencyConflict,
+    );
+    expect(sqs.enqueue).toHaveBeenCalledTimes(1);
+    expect(sqs.enqueue).toHaveBeenCalledWith(expect.any(String), 'request', original.job_id);
+  });
+
+  it('leaves unconfirmed deliveries for the worker', async () => {
+    const { service, stored } = makeService({ unconfirmed: true });
+    const job = await service.createJob({ task_name: 'wordcount' });
+    expect(stored.get('pending')).toContain(job.job_id);
+  });
+
+  it('returns the reservation after a rejection with unconfirmed status', async () => {
+    const { service, stored } = makeService({ enqueueFails: true, finishFails: true });
+    const job = await service.createJob({ task_name: 'wordcount' });
+    expect(stored.get('pending')).toContain(job.job_id);
   });
 
   it('throws JobNotFoundError for missing jobs', async () => {
@@ -133,7 +174,7 @@ describe('JobsService', () => {
     await expect(service.createJob({ task_name: 'wordcount' })).rejects.toThrow(
       'store unavailable',
     );
-    expect(calls).toEqual(['set']);
+    expect(calls).toEqual(['reserve']);
     expect(sentBodies).toEqual([]);
   });
 });

@@ -76,6 +76,12 @@ func (c *Config) Validate() error {
 	if c.SQSRequestQueueURL == "" {
 		return errors.New("SQS_REQUEST_QUEUE_URL is required")
 	}
+	if c.PresignTTL < time.Second || c.PresignTTL > 7*24*time.Hour || c.PresignTTL%time.Second != 0 {
+		return errors.New("S3_PRESIGN_TTL must be 1..604800 whole seconds")
+	}
+	if c.RedisTTL < 0 || c.RedisTTL%time.Second != 0 {
+		return errors.New("REDIS_TTL must be non-negative whole seconds")
+	}
 	if c.S3Bucket == "" {
 		return errors.New("S3_BUCKET is required")
 	}

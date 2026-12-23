@@ -2,7 +2,12 @@ import { ArgumentsHost, Catch, ExceptionFilter, HttpException, Logger } from '@n
 import { Response } from 'express';
 
 import { errorEnvelope } from './envelope';
-import { CatalogNotFoundError, DomainError, JobNotFoundError } from './domain-errors';
+import {
+  CatalogNotFoundError,
+  DomainError,
+  IdempotencyConflict,
+  JobNotFoundError,
+} from './domain-errors';
 
 // 도메인/인프라 예외 → HTTP envelope 변환 경계.
 // 스택 트레이스 등 내부 정보는 응답에 노출하지 않는다.
@@ -15,6 +20,11 @@ export class DomainExceptionFilter implements ExceptionFilter {
 
     if (exception instanceof JobNotFoundError || exception instanceof CatalogNotFoundError) {
       response.status(404).json(errorEnvelope(exception.code, exception.message));
+      return;
+    }
+
+    if (exception instanceof IdempotencyConflict) {
+      response.status(409).json(errorEnvelope(exception.code, exception.message));
       return;
     }
 
@@ -36,10 +46,15 @@ export class DomainExceptionFilter implements ExceptionFilter {
       return;
     }
 
-    // body-parser 오류(413 본문 초과, 415 charset 등)는 HttpException이 아니라 catch-all로 떨어진다.
+    if (isClientHttpError(exception) && exception.status === 413) {
+      response.status(413).json(errorEnvelope('request_too_large', 'request exceeds 65536 bytes'));
+      return;
+    }
+
+    // body-parser 오류(415 charset 등)는 HttpException이 아니라 catch-all로 떨어진다.
     // Nest가 400으로 바꿔 주는 JSON 문법 오류와 같은 요청 본문 오류이므로 계약 A-1의 400으로 응답한다
     if (isClientHttpError(exception)) {
-      this.logger.warn(`request body rejected: ${String(exception)}`);
+      this.logger.warn(`request body rejected with status ${exception.status}`);
       response.status(400).json(errorEnvelope('invalid_request', 'request body is invalid'));
       return;
     }
@@ -49,7 +64,7 @@ export class DomainExceptionFilter implements ExceptionFilter {
   }
 }
 
-function isClientHttpError(exception: unknown): boolean {
+function isClientHttpError(exception: unknown): exception is { status: number } {
   if (typeof exception !== 'object' || exception === null || !('status' in exception)) {
     return false;
   }

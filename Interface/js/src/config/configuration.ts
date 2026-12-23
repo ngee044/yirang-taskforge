@@ -36,6 +36,10 @@ export function validateRequired(config: AppConfig): void {
   if (!config.sqsRequestQueueUrl) {
     throw new Error('SQS_REQUEST_QUEUE_URL is required');
   }
+  if (config.s3PresignTtlSec < 1 || config.s3PresignTtlSec > 604800) {
+    throw new Error('S3_PRESIGN_TTL_SEC must be 1..604800');
+  }
+  if (config.redisTtlSec < 0) throw new Error('REDIS_TTL_SEC must be non-negative');
   if (!config.s3Bucket) {
     throw new Error('S3_BUCKET is required');
   }
@@ -46,8 +50,8 @@ function parseIntEnv(key: string, fallback: number): number {
   if (raw === undefined || raw === '') {
     return fallback;
   }
-  const parsed = Number.parseInt(raw, 10);
-  if (Number.isNaN(parsed)) {
+  const parsed = Number(raw);
+  if (!Number.isSafeInteger(parsed)) {
     throw new Error(`invalid integer for ${key}: ${raw}`);
   }
   return parsed;
