@@ -36,7 +36,7 @@ class FakeQueue:
 
     def enqueue(self, body: str, message_group_id: str, job_id: str) -> bool:
         if self._fail:
-            raise RuntimeError("sqs down")
+            raise EnqueueError("queue rejected request")
         self.bodies.append(body)
         self.groups.append(message_group_id)
         self.ids.append(job_id)
@@ -121,7 +121,7 @@ def test_create_job_builds_contract_message() -> None:
     assert status["task_name"] == "wordcount"
 
 
-def test_create_job_queue_failure_raises_domain_error() -> None:
+def test_create_job_queue_rejection_raises_domain_error() -> None:
     service, _, store = make_service(queue=FakeQueue(fail=True))
 
     with pytest.raises(EnqueueError):

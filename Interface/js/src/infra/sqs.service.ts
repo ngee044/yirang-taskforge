@@ -57,7 +57,7 @@ export class SqsService {
 
   async enqueue(body: string, messageGroupId: string, jobId: string): Promise<boolean> {
     try {
-      await this.client.send(
+      const result = await this.client.send(
         new SendMessageCommand({
           QueueUrl: this.queueUrl,
           MessageBody: body,
@@ -66,9 +66,15 @@ export class SqsService {
         }),
         { abortSignal: AbortSignal.timeout(AWS_OPERATION_TIMEOUT_MS) },
       );
-      return true;
+      return typeof result.MessageId === 'string' && result.MessageId.length > 0;
     } catch (error) {
-      if (!(error instanceof SQSServiceException) || TRANSIENT_ERRORS.has(error.name)) return false;
+      if (
+        !(error instanceof SQSServiceException) ||
+        !error.name ||
+        error.name === 'UnknownError' ||
+        TRANSIENT_ERRORS.has(error.name)
+      )
+        return false;
       const status = error.$metadata.httpStatusCode;
       if (status !== undefined && status >= 400 && status < 500 && status !== 408 && status !== 429)
         throw error;

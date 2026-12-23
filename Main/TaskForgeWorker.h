@@ -7,7 +7,6 @@
 
 #include "AWSS3Client.h"
 #include "AWSSQSConsumer.h"
-#include "AWSSQSPublisher.h"
 #include "ThreadPool.h"
 
 #include <aws/s3/S3Client.h>
@@ -23,6 +22,8 @@
 #include <mutex>
 #include <optional>
 #include <string>
+
+class JobDispatcher;
 
 class TaskForgeWorker
 {
@@ -60,7 +61,7 @@ private:
 	std::unique_ptr<AWSService::AWSS3Client> s3_client_;
 	std::unique_ptr<Aws::S3::S3Client> s3_object_client_;
 	std::unique_ptr<AWSService::AWSSQSConsumer> sqs_consumer_;
-	std::unique_ptr<AWSService::AWSSQSPublisher> sqs_publisher_;
+	std::unique_ptr<JobDispatcher> dispatcher_;
 	std::unique_ptr<TaskExecutor> task_executor_;
 	std::unique_ptr<TaskDLQ> task_dlq_;
 

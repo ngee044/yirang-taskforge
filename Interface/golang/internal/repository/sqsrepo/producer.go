@@ -34,33 +34,33 @@ func (p *Producer) Enqueue(ctx context.Context, body, messageGroupID, jobID stri
 	ctx, cancel := context.WithTimeout(ctx, operationTimeout)
 	defer cancel()
 
-	_, err := p.client.SendMessage(ctx, &sqs.SendMessageInput{
+	sent, err := p.client.SendMessage(ctx, &sqs.SendMessageInput{
 		QueueUrl:               awssdk.String(p.queueURL),
 		MessageBody:            awssdk.String(body),
 		MessageGroupId:         awssdk.String(messageGroupID),
 		MessageDeduplicationId: awssdk.String(jobID),
 	}, func(options *sqs.Options) { options.RetryMaxAttempts = 1 })
-	if err != nil {
-		var response interface{ HTTPStatusCode() int }
-		if errors.As(err, &response) && !transientServiceError(err) {
-			if status := response.HTTPStatusCode(); status >= 400 && status < 500 && status != 408 && status != 429 {
-				return false, fmt.Errorf("send message: %w", err)
-			}
-		}
-		slog.Warn("queue delivery unconfirmed", "job_id", jobID)
-		return false, nil
+	if err == nil && sent != nil && sent.MessageId != nil && *sent.MessageId != "" {
+		return true, nil
 	}
-	return true, nil
+	var response interface{ HTTPStatusCode() int }
+	if errors.As(err, &response) && !unconfirmedServiceError(err) {
+		if status := response.HTTPStatusCode(); status >= 400 && status < 500 && status != 408 && status != 429 {
+			return false, fmt.Errorf("send message: %w", err)
+		}
+	}
+	slog.Warn("queue delivery unconfirmed", "job_id", jobID)
+	return false, nil
 }
 
-// SQS can also return HTTP 400 for throttling and service timeouts.
-func transientServiceError(err error) bool {
+// An unreadable reply or throttled request does not confirm a rejection.
+func unconfirmedServiceError(err error) bool {
 	var serviceError interface{ ErrorCode() string }
 	if !errors.As(err, &serviceError) {
-		return false
+		return true
 	}
 	switch serviceError.ErrorCode() {
-	case "RequestTimeout", "RequestTimeoutException", "InternalError",
+	case "", "UnknownError", "RequestTimeout", "RequestTimeoutException", "InternalError",
 		"RequestThrottled", "RequestThrottledException", "Throttling",
 		"ThrottlingException", "ThrottledException", "TooManyRequestsException",
 		"KmsThrottled", "RequestLimitExceeded", "SlowDown":

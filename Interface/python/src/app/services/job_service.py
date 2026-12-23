@@ -146,15 +146,18 @@ class JobService:
         if not downloads:
             try:
                 confirmed = await anyio.to_thread.run_sync(self._queue.enqueue, message, self._message_group_id, job_id)
-            except Exception as exc:
+            except EnqueueError:
                 status.update(
                     status="failed",
                     failure_reason="queue rejected request",
                     updated_at=datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
                 )
                 if await self._finish(job, json.dumps(status)):
-                    raise EnqueueError("queue rejected request") from exc
+                    raise
                 return result
+            except Exception:
+                # 송신 뒤 응답 해석이 실패해도 워커가 같은 작업 ID로 발행을 복구합니다.
+                confirmed = False
             if confirmed:
                 await self._finish(job, "")
             else:

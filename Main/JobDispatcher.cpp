@@ -7,11 +7,13 @@
 
 #include <aws/s3/model/DeleteObjectRequest.h>
 #include <aws/s3/model/HeadObjectRequest.h>
+#include <aws/sqs/model/SendMessageRequest.h>
 
 #include <algorithm>
 #include <chrono>
 #include <format>
 #include <random>
+#include <utility>
 
 using namespace Utilities;
 
@@ -67,9 +69,29 @@ return 1
 }
 
 JobDispatcher::JobDispatcher(
-	const Configurations& config, sw::redis::Redis& redis, const Aws::S3::S3Client& s3, AWSService::AWSSQSPublisher& publisher, const std::atomic<bool>& running)
-	: config_(config), redis_(redis), s3_(s3), publisher_(publisher), running_(running)
+	const Configurations& config, sw::redis::Redis& redis, const Aws::S3::S3Client& s3, std::unique_ptr<Aws::SQS::SQSClient> publisher, const std::atomic<bool>& running)
+	: config_(config), redis_(redis), s3_(s3), publisher_(std::move(publisher)), running_(running)
 {
+}
+
+auto JobDispatcher::send_message(const std::string& body, const std::string& group, const std::string& deduplication_id) const -> std::expected<void, std::string>
+{
+	// CppToolkit의 발행 래퍼는 응답 ID를 제공하지 않아 빈 성공 응답과 확인된 발행을 구별할 수 없습니다.
+	Aws::SQS::Model::SendMessageRequest request;
+	request.SetQueueUrl(config_.sqs_request_queue_url().c_str());
+	request.SetMessageBody(body.c_str());
+	request.SetMessageGroupId(group.c_str());
+	request.SetMessageDeduplicationId(deduplication_id.c_str());
+	auto sent = publisher_->SendMessage(request);
+	if (!sent.IsSuccess())
+	{
+		return std::unexpected(std::format("SQS send failed (HTTP {})", static_cast<int>(sent.GetError().GetResponseCode())));
+	}
+	if (sent.GetResult().GetMessageId().empty())
+	{
+		return std::unexpected("missing SQS message ID");
+	}
+	return {};
 }
 
 auto JobDispatcher::inputs_ready(const std::vector<std::string>& keys, int64_t until, const std::function<bool()>& renew) const -> std::expected<bool, std::string>
@@ -265,7 +287,7 @@ auto JobDispatcher::process_one(void) -> std::expected<bool, std::string>
 			return true;
 		}
 		raw = std::move(sending);
-		auto sent = publisher_.send_message(body.c_str(), pending.at("group_id").as_string().c_str(), id.c_str());
+		auto sent = send_message(body, pending.at("group_id").as_string().c_str(), id);
 		const auto elapsed = now_ms() - (publish_until - publication_window_sec) * 1000;
 		if (sent)
 		{

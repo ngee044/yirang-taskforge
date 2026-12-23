@@ -52,6 +52,12 @@ class QueueEndpoint(BaseHTTPRequestHandler):
         mode = args[0] if args else "wire"
         if mode == "disconnected":
             return
+        if mode in ("broken-200", "broken-400", "broken-502", "missing-id"):
+            if mode == "missing-id":
+                self.reply(200, {})
+            else:
+                self.reply(int(mode.removeprefix("broken-")), b"\xff")
+            return
         if mode in ("RequestTimeout", "RequestThrottled", "ValidationException"):
             self.reply(400, {"__type": mode, "message": "test SQS error"})
             return
@@ -68,12 +74,12 @@ class QueueEndpoint(BaseHTTPRequestHandler):
                 return
         self.reply(403, {"__type": "AccessDeniedException", "message": "test rejection"})
 
-    def reply(self, code: int, body: dict) -> None:
-        data = json.dumps(body).encode()
+    def reply(self, code: int, body: dict | bytes) -> None:
+        data = body if isinstance(body, bytes) else json.dumps(body).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/x-amz-json-1.0")
         self.send_header("Content-Length", str(len(data)))
-        if code >= 400:
+        if code >= 400 and isinstance(body, dict):
             self.send_header("x-amzn-errortype", body["__type"])
         self.end_headers()
         self.wfile.write(data)
@@ -109,7 +115,9 @@ def post(
         headers["Idempotency-Key"] = key
     conn = http.client.HTTPConnection(f"{prefix}-{lang}", ports[lang], timeout=12)
     try:
-        conn.request("POST", "/api/v1/jobs", [body[:7], body[7:]] if chunked else body, headers, encode_chunked=chunked)
+        conn.request(
+            "POST", "/api/v1/jobs", [body[:15], body[15:]] if chunked else body, headers, encode_chunked=chunked
+        )
         reply = conn.getresponse()
         envelope = json.loads(reply.read())
         assert reply.status == expected, (lang, expected, reply.status, envelope.get("error"))
@@ -226,7 +234,10 @@ def boundaries(lang: str) -> None:
     post(lang, with_files("a.txt"), 500, key)
     db.delete("taskforge:request:" + key)
     key = str(uuid.uuid4())
-    request = json.dumps(with_files("valid"))
+    post(lang, b'{"task_name":"success","extra":"\xed\xa0\x80"}', 400)
+    post(lang, b'{"task_name":"\xed\xa0\x80"}', 400, chunked=True)
+    # 청크 경계가 한 글자의 UTF-8 바이트열 중간에 놓입니다.
+    request = json.dumps(with_files("valid", task="한"), ensure_ascii=False, separators=(",", ":"))
     post(lang, request.encode("utf-16-le"), 400, content_type="application/json; charset=utf-16le")
     post(lang, request.encode("utf-32-be"), 400, chunked=True)
     job = post(lang, request.encode("utf-8-sig"), key=key)["job_id"]
@@ -249,6 +260,10 @@ def fault_scenarios() -> list[str]:
             "rejected",
             "ValidationException",
             "disconnected",
+            "broken-200",
+            "broken-400",
+            "broken-502",
+            "missing-id",
             "RequestThrottled",
             "RequestTimeout",
             "lost-reply",
@@ -267,7 +282,7 @@ def fault_scenarios() -> list[str]:
                 continue
             assert job == created["job_id"] and created["upload_urls"] == []
             assert post(lang, data, key=key) == created and calls.count(job) == 1
-            if mode in ("disconnected", "RequestThrottled", "RequestTimeout"):
+            if mode not in ("lost-reply", "fast-worker"):
                 assert status(job)["status"] == "queued" and db.exists("taskforge:pending:" + job)
                 delayed.append(job)
             else:

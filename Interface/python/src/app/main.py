@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import codecs
 import logging
 from contextlib import asynccontextmanager
 
@@ -34,6 +35,7 @@ class RequestSizeLimit:
             return
 
         size = 0
+        decoder = codecs.getincrementaldecoder("utf-8")()
 
         async def limited_receive() -> Message:
             nonlocal size
@@ -45,6 +47,10 @@ class RequestSizeLimit:
             # JSON의 원시 NUL을 거부해 json.loads(bytes)가 UTF-16/32를 자동 판별하지 않도록 합니다.
             if b"\x00" in chunk:
                 raise StarletteHTTPException(400, "request must be valid UTF-8 JSON")
+            try:
+                decoder.decode(chunk, final=not message.get("more_body", False))
+            except UnicodeDecodeError:
+                raise StarletteHTTPException(400, "request must be valid UTF-8 JSON") from None
             return message
 
         await self.app(scope, limited_receive, send)

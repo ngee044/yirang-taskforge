@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import boto3
 from botocore.config import Config as BotoConfig
-from botocore.exceptions import BotoCoreError, ClientError
+from botocore.exceptions import ClientError
+
+from app.core.errors import EnqueueError
 
 _TRANSIENT_ERRORS = {
     "RequestTimeout",
@@ -35,7 +37,7 @@ class SQSRepository:
 
     def enqueue(self, body: str, message_group_id: str, job_id: str) -> bool:
         try:
-            self._client.send_message(
+            response = self._client.send_message(
                 QueueUrl=self._queue_url,
                 MessageBody=body,
                 MessageGroupId=message_group_id,
@@ -44,12 +46,17 @@ class SQSRepository:
         except ClientError as exc:
             status = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode", 0)
             code = exc.response.get("Error", {}).get("Code")
-            if 400 <= status < 500 and status not in (408, 429) and code not in _TRANSIENT_ERRORS:
-                raise
+            if (
+                400 <= status < 500
+                and status not in (408, 429)
+                and code
+                and code not in (str(status), "UnknownError")
+                and code not in _TRANSIENT_ERRORS
+            ):
+                raise EnqueueError("queue rejected request") from exc
             return False
-        except BotoCoreError:
-            return False
-        return True
+        message_id = response.get("MessageId")
+        return isinstance(message_id, str) and bool(message_id)
 
     def ping(self) -> None:
         self._client.get_queue_attributes(QueueUrl=self._queue_url, AttributeNames=["QueueArn"])

@@ -158,7 +158,7 @@ TaskForgeWorker::TaskForgeWorker(std::shared_ptr<Configurations> configurations)
 	, s3_client_(nullptr)
 	, s3_object_client_(nullptr)
 	, sqs_consumer_(nullptr)
-	, sqs_publisher_(nullptr)
+	, dispatcher_(nullptr)
 	, task_executor_(nullptr)
 	, task_dlq_(nullptr)
 	, running_(false)
@@ -235,7 +235,7 @@ auto TaskForgeWorker::stop(void) -> void
 		thread_pool_.reset();
 	}
 
-	sqs_publisher_.reset();
+	dispatcher_.reset();
 	s3_object_client_.reset();
 	s3_client_.reset();
 	redis_client_.reset();
@@ -365,21 +365,22 @@ auto TaskForgeWorker::connect_aws_service(void) -> std::expected<void, std::stri
 	bool use_virtual_addressing = configurations_->aws_endpoint().empty();
 	Aws::S3::S3ClientConfiguration download_config(config, Aws::Client::AWSAuthV4Signer::PayloadSigningPolicy::Never, use_virtual_addressing);
 
+	std::unique_ptr<Aws::SQS::SQSClient> publisher;
 	if (!configurations_->aws_access_key().empty())
 	{
 		Aws::Auth::AWSCredentials credentials(configurations_->aws_access_key().c_str(), configurations_->aws_secret_key().c_str());
 		s3_client_ = std::make_unique<AWSService::AWSS3Client>(credentials.GetAWSAccessKeyId(), credentials.GetAWSSecretKey(), config, use_virtual_addressing);
 		s3_object_client_ = std::make_unique<Aws::S3::S3Client>(credentials, nullptr, download_config);
-		sqs_publisher_ = std::make_unique<AWSService::AWSSQSPublisher>(configurations_->aws_access_key(), configurations_->aws_secret_key(), config);
+		publisher = std::make_unique<Aws::SQS::SQSClient>(credentials, nullptr, config);
 	}
 	else
 	{
 		s3_client_ = std::make_unique<AWSService::AWSS3Client>(config, use_virtual_addressing);
 		s3_object_client_ = std::make_unique<Aws::S3::S3Client>(download_config);
-		sqs_publisher_ = std::make_unique<AWSService::AWSSQSPublisher>(config);
+		publisher = std::make_unique<Aws::SQS::SQSClient>(Aws::SQS::SQSClientConfiguration(config));
 	}
 
-	sqs_publisher_->sqs_url(configurations_->sqs_request_queue_url());
+	dispatcher_ = std::make_unique<JobDispatcher>(*configurations_, *redis_client_, *s3_object_client_, std::move(publisher), running_);
 
 	AWSService::AWSSQSConsumerConfig consume_config;
 	consume_config.wait_time_seconds = configurations_->sqs_wait_time_seconds();
@@ -443,10 +444,9 @@ auto TaskForgeWorker::start_background_jobs(void) -> std::expected<void, std::st
 
 auto TaskForgeWorker::dispatch_pending(void) -> std::expected<void, std::string>
 {
-	JobDispatcher dispatcher(*configurations_, *redis_client_, *s3_object_client_, *sqs_publisher_, running_);
 	while (running_.load())
 	{
-		auto processed = dispatcher.process_one();
+		auto processed = dispatcher_->process_one();
 		if (processed && *processed)
 		{
 			continue;
@@ -904,8 +904,8 @@ auto TaskForgeWorker::handle_processing_failure(JobState& state, boost::json::ob
 		return std::unexpected(queued_saved.error());
 	}
 
-	auto republished = sqs_publisher_->send_message(Aws::String(boost::json::serialize(republish).c_str()), Aws::String(configurations_->sqs_message_group_id().c_str()),
-													Aws::String(std::format("{}-retry-{}", job_id, try_count).c_str()));
+	auto republished
+		= dispatcher_->send_message(boost::json::serialize(republish), configurations_->sqs_message_group_id(), std::format("{}-retry-{}", job_id, try_count));
 	if (!republished)
 	{
 		Logger::handle().write(LogTypes::Error, std::format("cannot republish job [{}] for retry: {}", job_id, republished.error()));
