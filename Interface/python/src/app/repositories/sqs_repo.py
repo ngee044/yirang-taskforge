@@ -50,7 +50,7 @@ class SQSRepository:
                 400 <= status < 500
                 and status not in (408, 429)
                 and code
-                and code not in (str(status), "UnknownError")
+                and code not in (str(status), "Unknown", "UnknownError")
                 and code not in _TRANSIENT_ERRORS
             ):
                 raise EnqueueError("queue rejected request") from exc

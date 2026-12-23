@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strconv"
 	"time"
 
 	awssdk "github.com/aws/aws-sdk-go-v2/aws"
@@ -43,30 +44,33 @@ func (p *Producer) Enqueue(ctx context.Context, body, messageGroupID, jobID stri
 	if err == nil && sent != nil && sent.MessageId != nil && *sent.MessageId != "" {
 		return true, nil
 	}
-	var response interface{ HTTPStatusCode() int }
-	if errors.As(err, &response) && !unconfirmedServiceError(err) {
-		if status := response.HTTPStatusCode(); status >= 400 && status < 500 && status != 408 && status != 429 {
-			return false, fmt.Errorf("send message: %w", err)
-		}
+	if confirmedRejection(err) {
+		return false, fmt.Errorf("send message: %w", err)
 	}
 	slog.Warn("queue delivery unconfirmed", "job_id", jobID)
 	return false, nil
 }
 
 // An unreadable reply or throttled request does not confirm a rejection.
-func unconfirmedServiceError(err error) bool {
+func confirmedRejection(err error) bool {
+	var response interface{ HTTPStatusCode() int }
 	var serviceError interface{ ErrorCode() string }
-	if !errors.As(err, &serviceError) {
-		return true
+	if !errors.As(err, &response) || !errors.As(err, &serviceError) {
+		return false
+	}
+	status := response.HTTPStatusCode()
+	if status < 400 || status >= 500 || status == 408 || status == 429 {
+		return false
 	}
 	switch serviceError.ErrorCode() {
-	case "", "UnknownError", "RequestTimeout", "RequestTimeoutException", "InternalError",
+	case "", "Unknown", "UnknownError", strconv.Itoa(status),
+		"RequestTimeout", "RequestTimeoutException", "InternalError",
 		"RequestThrottled", "RequestThrottledException", "Throttling",
 		"ThrottlingException", "ThrottledException", "TooManyRequestsException",
 		"KmsThrottled", "RequestLimitExceeded", "SlowDown":
-		return true
+		return false
 	}
-	return false
+	return true
 }
 
 // Ping verifies the queue is reachable.

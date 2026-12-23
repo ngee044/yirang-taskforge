@@ -52,6 +52,9 @@ class QueueEndpoint(BaseHTTPRequestHandler):
         mode = args[0] if args else "wire"
         if mode == "disconnected":
             return
+        if mode == "missing-code":
+            self.reply(400, b"{}")
+            return
         if mode in ("broken-200", "broken-400", "broken-502", "missing-id"):
             if mode == "missing-id":
                 self.reply(200, {})
@@ -264,6 +267,7 @@ def fault_scenarios() -> list[str]:
             "broken-400",
             "broken-502",
             "missing-id",
+            "missing-code",
             "RequestThrottled",
             "RequestTimeout",
             "lost-reply",

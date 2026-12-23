@@ -68,14 +68,13 @@ export class SqsService {
       );
       return typeof result.MessageId === 'string' && result.MessageId.length > 0;
     } catch (error) {
+      if (!(error instanceof SQSServiceException)) return false;
+      const status = error.$metadata.httpStatusCode;
       if (
-        !(error instanceof SQSServiceException) ||
-        !error.name ||
-        error.name === 'UnknownError' ||
+        ['', 'Unknown', 'UnknownError', String(status)].includes(error.name) ||
         TRANSIENT_ERRORS.has(error.name)
       )
         return false;
-      const status = error.$metadata.httpStatusCode;
       if (status !== undefined && status >= 400 && status < 500 && status !== 408 && status !== 429)
         throw error;
       return false;
