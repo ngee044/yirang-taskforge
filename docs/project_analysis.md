@@ -3,27 +3,28 @@
 | 항목 | 내용 |
 |---|---|
 | 문서 ID | YTF-ANL-001 |
-| 버전 | 1.3.0 |
+| 버전 | 1.4.0 |
 | 기준 표준 | ISO/IEC 25010, ISO/IEC/IEEE 29148:2018 |
 | 작성일 / 최종 수정일 | 2026-11-07 / 2026-12-23 |
 | 상태 | Active |
-| 대상 커밋 | `3e615c8` |
+| 대상 커밋 | `9912846` |
 
 ## 1. 목적과 범위
 
-Go·Python·TypeScript API는 작업을 접수하고 상태를 조회하는 동일 REST 계약을 독립 구현합니다. C++23 워커는 SQS FIFO에서 요청을 수신해 화이트리스트의 실행파일만 실행합니다. S3는 입력과 결과 파일을, Redis는 작업 상태와 태스크 카탈로그를 보관합니다. 워커는 처리 실패를 로컬 파일 DLQ에 기록하고 재시도 한도 안에서 요청을 재발행합니다.
+Go·Python·TypeScript API는 작업을 접수하고 상태를 조회하는 동일 REST 계약을 독립 구현합니다. C++23 워커는 SQS FIFO에서 요청을 수신해 화이트리스트의 실행파일만 실행합니다. 입력이 있는 작업은 S3에서 파일 준비를 확인한 뒤 발행합니다. S3는 입력·결과 파일과 완료 기록을, Redis는 재요청 키, 발행 대기, 실행 임대, 작업 상태와 태스크 카탈로그를 보관합니다. 워커는 처리 실패를 로컬 파일 DLQ에 기록하고 재시도 한도 안에서 요청을 재발행합니다.
 
 웹 콘솔·SaaS·인증·결제·분산 추적은 현재 구현 범위에 없습니다. [확장 제안](NEXTJS_SAAS_TASK_LIST.md)은 현재 개선 작업과 구분합니다. 요구사항은 [SRS](SRS.md), 계약은 [API](API.md), 상세 구조는 [SAD](SAD.md)가 기준입니다.
 
 ```mermaid
 flowchart LR
     Client -->|REST| API[Go / Python / TypeScript]
-    API -->|queued| Redis
-    API -->|JobRequested| SQS
+    API -->|queued 및 발행 대기| Redis
+    API -->|입력 없는 작업| SQS
     Client <-->|presigned URL| S3
     SQS --> Worker[C++ TaskForgeWorker]
-    Worker <-->|입력 / 결과| S3
-    Worker -->|상태 / 카탈로그| Redis
+    Worker -->|준비된 작업 및 복구 발행| SQS
+    Worker <-->|입력 확인 / 결과 / 완료 기록| S3
+    Worker <-->|발행 대기 / 임대 / 상태 / 카탈로그| Redis
     Worker --> Tasks[화이트리스트 태스크]
     Worker <--> DLQ[로컬 재시도 파일]
 ```
@@ -32,10 +33,10 @@ flowchart LR
 
 | 범위 | 실측 구성 | 역할·의존 | 근거 |
 |---|---|---|---|
-| Main | `.cpp` 6개, 헤더 5개, 태스크 스크립트 2개 | C++23 실행 서비스, CppToolkit·Boost·AWS SDK·Redis | `Main/CMakeLists.txt:26`, `Main/main.cpp:19` |
-| Go API | `cmd/api` + `internal`의 Go 파일 15개 | Gin → 서비스 → S3/SQS/Redis 어댑터, Go 최소 1.24 | `Interface/golang/go.mod:3`, `Interface/golang/cmd/api/main.go:24` |
-| Python API | `src/app` 및 테스트의 Python 파일 18개 | FastAPI → JobService → 동기 boto3/비동기 Redis, Python 최소 3.11 | `Interface/python/pyproject.toml:5`, `Interface/python/src/app/main.py:25` |
-| TypeScript API | `src` 및 테스트의 TypeScript 파일 20개 | NestJS·strict TypeScript → JobsService → 어댑터 | `Interface/js/src/main.ts:10`, `Interface/js/tsconfig.json:17` |
+| Main | `.cpp` 9개, 헤더 9개, 태스크 스크립트 2개 | C++23 실행 서비스, CppToolkit·Boost·AWS SDK·Redis | `Main/CMakeLists.txt:33`, `Main/main.cpp:19` |
+| Go API | `cmd/api` + `internal`의 Go 파일 16개 | Gin → 서비스 → S3/SQS/Redis 어댑터, Go 최소 1.24 | `Interface/golang/go.mod:3`, `Interface/golang/cmd/api/main.go:24` |
+| Python API | `src/app` 및 테스트의 Python 파일 19개 | FastAPI → JobService → 동기 boto3/비동기 Redis, Python 최소 3.11 | `Interface/python/pyproject.toml:5`, `Interface/python/src/app/main.py:60` |
+| TypeScript API | `src` 및 테스트의 TypeScript 파일 20개 | NestJS·strict TypeScript → JobsService → 어댑터 | `Interface/js/src/main.ts:11`, `Interface/js/tsconfig.json:17` |
 | 배포 | 서비스 6개, 애플리케이션 이미지 4개 | LocalStack·Redis·워커·API 3종 | `docker/docker-compose.yml:3` |
 | 자동화 | CI 잡 4개 | 언어 게이트 3개 → C++ 이미지 빌드와 Compose E2E | `.github/workflows/gates.yml:14` |
 
@@ -46,21 +47,21 @@ Main의 모든 소스가 CMake에 등록되어 있고 선언만 남은 메서드
 | 분류 | 최종 구현·근거 | 작업 |
 |---|---|---|
 | 종료 | 신호 선차단·sigwait, 안전한 정리 경로 (`Main/main.cpp:19`) | T-003 완료 |
-| 실행 제한 | 프로세스 그룹 종료·자식 신호 마스크 복원 (`Main/TaskExecutor.cpp:26`) | T-004 완료 |
-| 상태 일관성 | Redis optional 조회·expected 전파·ACK 보류 (`Main/TaskForgeWorker.cpp:788`) | T-005 완료 |
-| readiness | Python/JS 병렬 예산·3종 고정 unavailable (`Interface/python/src/app/api/routes.py:68`) | T-006 완료 |
+| 실행 제한 | 프로세스 그룹 종료·자식 신호 마스크 복원 (`Main/TaskExecutor.cpp:27`) | T-004 완료 |
+| 상태 일관성 | Redis optional 조회·expected 전파·ACK 보류 (`Main/JobState.cpp:85`) | T-005 완료 |
+| readiness | Python/JS 병렬 예산·3종 고정 unavailable (`Interface/python/src/app/api/routes.py:75`) | T-006 완료 |
 | 파일 처리 | 두 태스크 dotglob | T-007 완료 |
 | API 구조·종료 | Go found/error 구분, JS 최소 Pick 주입·HTTP drain 후 quit | T-008/T-011 완료 |
-| 워커 자원 | LongTerm 한 개·protected 모니터·조건 변수 통지, 미사용 priority/상속/future 제거 (`Main/TaskForgeWorker.cpp:261`, `:420`) | T-009 완료 |
-| 컨벤션·검증 | Latest 포맷 설정, CTest 5개·격리 복구 6그룹·CI 포맷 게이트 | T-002/T-010 완료 |
+| 워커 자원 | LongTerm 스레드 두 개에서 발행 대기와 DLQ 관측을 분리하고 종료를 통지 (`Main/TaskForgeWorker.cpp:246`, `:435`) | T-009 완료 |
+| 컨벤션·검증 | Latest 포맷 설정, CTest 5개·격리 복구 11그룹·격리 발행 13그룹·CI 포맷 게이트 | T-002/T-010 완료 |
 | 추적성 | docs 추적 복원과 현재 본문·양방향 매핑 | T-001 완료 |
-| 재수신 | 스키마 오류에도 종결 상태 유지, 예약 ID와 NUL 검증 (`Main/MessageValidation.cpp:19`, `Main/TaskForgeWorker.cpp:481`) | T-012 완료 |
-| 입력 보존 | 세 API가 잘못된 타입과 중복 이름을 거부하고 워커가 시도별 경로와 저장 길이를 검사 (`Main/TaskForgeWorker.cpp:120`, `:585`) | T-013 완료 |
-| 오류 처리 | 유효한 설정 항목 선별, 넓은 정수로 상한 비교, DLQ 파일 닫기 오류 전파 (`Main/Configurations.cpp:234`, `Main/TaskExecutor.cpp:84`, `Main/TaskDLQ.cpp:70`) | T-014 완료 |
-| 배포본 | 끝 개행 보존과 태스크·설정의 증분 복사 (`Main/tasks/wordcount.sh:14`, `Main/tasks/checksum.sh:21`, `Main/CMakeLists.txt:38`) | T-015 완료 |
+| 재수신 | 스키마 오류에도 종결 상태 유지, 예약 ID와 NUL 검증 (`Main/MessageValidation.cpp:20`, `Main/TaskForgeWorker.cpp:481`) | T-012 완료 |
+| 입력 보존 | 세 API가 잘못된 타입과 중복 이름을 거부하고 워커가 시도별 경로와 저장 길이를 검사 (`Main/TaskForgeWorker.cpp:115`, `:751`) | T-013 완료 |
+| 오류 처리 | 유효한 설정 항목 선별, 넓은 정수로 상한 비교, DLQ 파일 닫기 오류 전파 (`Main/Configurations.cpp:267`, `Main/TaskExecutor.cpp:86`, `Main/TaskDLQ.cpp:70`) | T-014 완료 |
+| 배포본 | 끝 개행 보존과 태스크·설정의 증분 복사 (`Main/tasks/wordcount.sh:14`, `Main/tasks/checksum.sh:21`, `Main/CMakeLists.txt:45`) | T-015 완료 |
 | 의존성 | JS 잠금 파일 갱신 후 Node 22·26에서 전체·운영 `npm audit` 보고 0건 (`Interface/js/package-lock.json:1707`, `:6873`) | T-016 완료 |
 
-완료 근거·커밋은 [task_list](task_list.md), 수정한 문제는 [SPR](SPR.md), 실제 시험 강도는 [VERIFICATION](VERIFICATION.md)을 따릅니다. 워커 Redis timeout, 비원자적 재실행 가능성, 입력 계약 편차와 Python lock/mypy는 후속 제한으로 남습니다.
+완료 근거·커밋은 [task_list](task_list.md), 수정한 문제는 [SPR](SPR.md), 실제 시험 강도는 [VERIFICATION](VERIFICATION.md)을 따릅니다. 설계 개선 작업 T-017–021의 변경 전후 비교는 §6에 있습니다. 외부 효과에 대한 태스크별 중복 방지, 실 AWS 검증, Python 잠금 파일·mypy는 운영·도구 측면에서 별도 확인이 필요합니다.
 
 ## 4. 현상 유지 판단
 
@@ -86,17 +87,17 @@ Main의 모든 소스가 CMake에 등록되어 있고 선언만 남은 메서드
 
 ## 6. 설계 검토
 
-설계 이슈 5건의 [검토 순서와 선행 결정](task_list.md#설계-개선-계획-바로가기)을 작업 목록에 정리했습니다. 아래 작업 링크에서 이슈별 구현 계획과 완료 기준을 확인할 수 있습니다.
+[작업 목록](task_list.md#설계-개선-계획-바로가기)의 다섯 항목을 같은 워커와 API에서 구현했습니다. §5의 초기 결함 및 해당 이슈가 기록한 변경 전 동작과 비교한 결과입니다.
 
-| 단계 | 설계에서 결정할 사항 | 후속 작업 |
+| 단계 | 변경 전 문제 | 적용한 설계와 시험 근거 |
 |---|---|---|
-| 요청 검증 | 세 API에 공통으로 적용할 파일명 길이, 배열 개수, 요청 크기와 정수 표기 기준을 정합니다. | [T-020 · #3 입력 기준](task_list.md#t-020-입력-크기와-정수-표기-기준-통일) |
-| 입력 업로드 | 업로드가 늦은 요청이 준비된 후속 요청을 막지 않도록 발행 시점을 정합니다. | [T-021 · #1 업로드 완료](task_list.md#t-021-업로드-완료와-실행-요청-분리) |
-| SQS 발행 | Redis에 `queued`를 쓴 뒤 발행이 거절되거나 응답이 유실됐을 때 누가 상태를 복구할지 정합니다. | [T-018 · #2 발행 실패](task_list.md#t-018-sqs-발행-실패와-결과-불명-복구) |
-| 워커 실행·종료 | Redis가 응답하지 않을 때 연결과 명령, 종료에 허용할 시간을 정합니다. | [T-019 · #4 대기 시간](task_list.md#t-019-워커-redis-시간-제한과-종료-예산) |
-| 완료 기록 | 재실행 시 외부에 같은 변경이 두 번 반영되지 않도록 워커와 태스크의 역할을 정합니다. | [T-017 · #5 중복 효과 방지](task_list.md#t-017-완료-기록-실패-후-중복-효과-방지) |
+| 요청 검증 | 길이 단위와 개수 제한, `30.0`·`3e1` 처리의 언어별 차이 | UTF-8 바이트·정숫값 기준으로 통일하고 실제 FIFO 본문 15건을 대조했습니다. [T-020 · #3](task_list.md#t-020-입력-크기와-정수-표기-기준-통일) |
+| 입력 업로드 | 늦은 PUT이 같은 FIFO 그룹의 후속 요청을 지연 | 워커가 S3에서 모든 입력을 확인한 후 발행합니다. 보류한 A보다 B가 먼저 완료됐고 부분 업로드 만료와 롤백도 확인했습니다. [T-021 · #1](task_list.md#t-021-업로드-완료와-실행-요청-분리) |
+| SQS 발행 | 응답 유실 시 상태를 복구할 근거가 없고 거절된 작업도 `queued`로 잔류 | Redis에 상태와 발행 원문을 함께 예약합니다. 확인된 거절, ID 없는 성공 응답, 워커 선완료를 구분했습니다. [T-018 · #2](task_list.md#t-018-sqs-발행-실패와-결과-불명-복구) |
+| 워커 실행·종료 | Redis 연결 이후 소켓 대기 시간을 설정할 수 없음 | redis++의 연결·소켓·풀 대기에 제한을 적용했습니다. 읽기·쓰기 중단과 SIGTERM 이후 원본 메시지를 복구했습니다. [T-019 · #4](task_list.md#t-019-워커-redis-시간-제한과-종료-예산) |
+| 완료 기록 | 태스크 성공 후 `done` 쓰기 실패 시 재수신으로 두 번 실행 | Redis 임대와 S3 완료 기록을 사용했습니다. 두 워커와 상태 만료를 포함한 시험에서 호출 1회, 외부 기록 1회였습니다. [T-017 · #5](task_list.md#t-017-완료-기록-실패-후-중복-효과-방지) |
 
-**T-017을 먼저 검토할 것을 권장합니다.** T-012는 Redis에 이미 기록된 종결 상태를 보호합니다(`Main/TaskForgeWorker.cpp:481`). 태스크 실행(`:545`) 후 `done` 저장(`:571`)에 실패한 [격리 시험](VERIFICATION.md#4-리뷰와-추가-재현)에서는 같은 작업이 두 번 실행됐습니다. 발행 실패 복구로 재전송을 도입할 때도 이 위험을 고려해야 합니다.
+T-012가 보호하는 종결 상태와 T-017의 완료 기록은 수명이 다릅니다. 결과 업로드 이후 Redis가 일시적으로 응답하지 않아도 S3 완료 기록이 남으면 다시 서명한 URL을 제공합니다. 기록을 남기기 전 장애까지 포괄하려면 태스크가 `TASKFORGE_JOB_ID`를 기준으로 외부 작업의 중복을 막아야 합니다. [검증 보고서](VERIFICATION.md#4-리뷰와-추가-재현)에 장애 주입과 확인 범위를 기록했습니다.
 
 ## 변경 이력
 
@@ -106,3 +107,4 @@ Main의 모든 소스가 CMake에 등록되어 있고 선언만 남은 메서드
 | 1.1.0 | 2026-11-07 | 개선점의 최종 구현·회귀·잔여 범위로 현행화 |
 | 1.2.0 | 2026-12-23 | `d50d729`의 초기 재현과 T-012–016의 시정 결과, 설계 검토 범위를 구분 |
 | 1.3.0 | 2026-12-23 | 처리 단계별 설계 이슈를 T-017부터 T-021까지 연결하고 검토 순서의 근거를 기록 |
+| 1.4.0 | 2026-12-23 | 설계 검토 결과와 시정 후 동작을 T-017–021, 갱신된 서비스 경계와 연결 |
