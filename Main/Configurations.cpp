@@ -23,6 +23,9 @@ Configurations::Configurations(const ArgumentParser& arguments)
 	, redis_port_(6379)
 	, redis_db_index_(0)
 	, redis_ttl_sec_(3600)
+	, redis_connect_timeout_ms_(1000)
+	, redis_command_timeout_ms_(2000)
+	, redis_startup_timeout_ms_(15000)
 	, aws_region_("us-east-1")
 	, aws_access_key_("")
 	, aws_secret_key_("")
@@ -78,6 +81,12 @@ auto Configurations::redis_db_index(void) const -> int { return redis_db_index_;
 
 auto Configurations::redis_ttl_sec(void) const -> long { return redis_ttl_sec_; }
 
+auto Configurations::redis_connect_timeout_ms(void) const -> int { return redis_connect_timeout_ms_; }
+
+auto Configurations::redis_command_timeout_ms(void) const -> int { return redis_command_timeout_ms_; }
+
+auto Configurations::redis_startup_timeout_ms(void) const -> int { return redis_startup_timeout_ms_; }
+
 auto Configurations::aws_region(void) const -> std::string { return aws_region_; }
 
 auto Configurations::aws_access_key(void) const -> std::string { return aws_access_key_; }
@@ -120,6 +129,12 @@ auto Configurations::validate_required(void) const -> std::expected<void, std::s
 	if (s3_bucket_.empty())
 	{
 		return std::unexpected("s3_bucket is required");
+	}
+
+	if (redis_connect_timeout_ms_ <= 0 || redis_command_timeout_ms_ <= 0 || redis_startup_timeout_ms_ <= 0
+		|| redis_connect_timeout_ms_ + (redis_db_index_ == 0 ? 2LL : 3LL) * redis_command_timeout_ms_ > redis_startup_timeout_ms_)
+	{
+		return std::unexpected("Redis timeouts must be positive and allow one startup attempt");
 	}
 
 	if (task_whitelist_.empty())
@@ -199,6 +214,9 @@ auto Configurations::load(void) -> void
 	read_int("redis_port", redis_port_);
 	read_int("redis_db_index", redis_db_index_);
 	read_long("redis_ttl_sec", redis_ttl_sec_);
+	read_int("redis_connect_timeout_ms", redis_connect_timeout_ms_);
+	read_int("redis_command_timeout_ms", redis_command_timeout_ms_);
+	read_int("redis_startup_timeout_ms", redis_startup_timeout_ms_);
 
 	read_string("aws_region", aws_region_);
 	read_string("aws_access_key", aws_access_key_);

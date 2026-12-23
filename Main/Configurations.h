@@ -35,6 +35,9 @@ public:
 	auto redis_port(void) const -> int;
 	auto redis_db_index(void) const -> int;
 	auto redis_ttl_sec(void) const -> long;
+	auto redis_connect_timeout_ms(void) const -> int;
+	auto redis_command_timeout_ms(void) const -> int;
+	auto redis_startup_timeout_ms(void) const -> int;
 
 	auto aws_region(void) const -> std::string;
 	auto aws_access_key(void) const -> std::string;
@@ -75,6 +78,9 @@ private:
 	int redis_port_;
 	int redis_db_index_;
 	long redis_ttl_sec_;
+	int redis_connect_timeout_ms_;
+	int redis_command_timeout_ms_;
+	int redis_startup_timeout_ms_;
 
 	std::string aws_region_;
 	std::string aws_access_key_;

@@ -7,11 +7,11 @@
 #include "AWSS3Client.h"
 #include "AWSSQSConsumer.h"
 #include "AWSSQSPublisher.h"
-#include "RedisClient.h"
 #include "ThreadPool.h"
 
 #include <aws/s3/S3Client.h>
 #include <boost/json.hpp>
+#include <sw/redis++/redis++.h>
 
 #include <atomic>
 #include <condition_variable>
@@ -54,7 +54,7 @@ private:
 
 	std::shared_ptr<Configurations> configurations_;
 	std::shared_ptr<Thread::ThreadPool> thread_pool_;
-	std::shared_ptr<Redis::RedisClient> redis_client_;
+	std::unique_ptr<sw::redis::Redis> redis_client_;
 	std::unique_ptr<AWSService::AWSS3Client> s3_client_;
 	std::unique_ptr<Aws::S3::S3Client> s3_download_client_;
 	std::unique_ptr<AWSService::AWSSQSConsumer> sqs_consumer_;

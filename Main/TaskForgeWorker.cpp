@@ -6,10 +6,12 @@
 #include "MessageValidation.h"
 #include "ThreadWorker.h"
 
+#include <aws/core/client/DefaultRetryStrategy.h>
 #include <aws/core/http/Scheme.h>
 #include <aws/s3/model/GetObjectRequest.h>
 
 #include <chrono>
+#include <csignal>
 #include <cstdint>
 #include <cstdlib>
 #include <ctime>
@@ -50,6 +52,12 @@ namespace
 		std::uniform_int_distribution<long long> distribution(0, capped / 2);
 
 		return std::chrono::milliseconds(capped + distribution(generator));
+	}
+
+	auto termination_pending(void) -> bool
+	{
+		sigset_t pending;
+		return ::sigpending(&pending) == 0 && (sigismember(&pending, SIGTERM) == 1 || sigismember(&pending, SIGINT) == 1);
 	}
 
 	// CppToolkit의 download_file은 로컬 쓰기 결과와 응답 길이를 반환하지 않습니다.
@@ -197,12 +205,6 @@ auto TaskForgeWorker::start(void) -> std::expected<void, std::string>
 		return std::unexpected(std::format("cannot connect redis: {}", redis_connected.error()));
 	}
 
-	auto catalog_uploaded = upload_task_catalog();
-	if (!catalog_uploaded)
-	{
-		return std::unexpected(std::format("cannot upload task catalog: {}", catalog_uploaded.error()));
-	}
-
 	auto aws_connected = connect_aws_service();
 	if (!aws_connected)
 	{
@@ -239,21 +241,16 @@ auto TaskForgeWorker::stop(void) -> void
 		sqs_consumer_.reset();
 	}
 
-	sqs_publisher_.reset();
-	s3_download_client_.reset();
-	s3_client_.reset();
-
 	if (thread_pool_ != nullptr)
 	{
 		thread_pool_->stop(true);
 		thread_pool_.reset();
 	}
 
-	if (redis_client_ != nullptr)
-	{
-		redis_client_->disconnect();
-		redis_client_.reset();
-	}
+	sqs_publisher_.reset();
+	s3_download_client_.reset();
+	s3_client_.reset();
+	redis_client_.reset();
 
 	Logger::handle().write(LogTypes::Information, "TaskForgeWorker stopped");
 }
@@ -270,38 +267,62 @@ auto TaskForgeWorker::create_thread_pool(void) -> std::expected<void, std::strin
 
 auto TaskForgeWorker::connect_redis(void) -> std::expected<void, std::string>
 {
-	redis_client_
-		= std::make_shared<Redis::RedisClient>(configurations_->redis_host(), configurations_->redis_port(), Redis::TLSOptions(), configurations_->redis_db_index());
+	using namespace std::chrono;
+	sw::redis::ConnectionOptions options;
+	options.host = configurations_->redis_host();
+	options.port = configurations_->redis_port();
+	options.db = configurations_->redis_db_index();
+	options.connect_timeout = milliseconds(configurations_->redis_connect_timeout_ms());
+	options.socket_timeout = milliseconds(configurations_->redis_command_timeout_ms());
+	sw::redis::ConnectionPoolOptions pool;
+	pool.size = 2;
+	pool.wait_timeout = options.socket_timeout;
 
-	std::string last_error = "";
-	for (auto attempt = 1; attempt <= redis_connect_attempts; attempt++)
+	const auto deadline = steady_clock::now() + milliseconds(configurations_->redis_startup_timeout_ms());
+	// TCP 연결, SELECT(필요 시), 상태 확인과 카탈로그 저장을 마칠 예산을 확보합니다.
+	const auto attempt_budget = options.connect_timeout + (options.db == 0 ? 2 : 3) * options.socket_timeout;
+	std::string last_error;
+	for (int attempt = 1; attempt <= redis_connect_attempts; ++attempt)
 	{
-		auto connected = redis_client_->connect();
-		if (connected)
+		if (termination_pending())
 		{
-			// connect()는 lazy이므로 실제 명령으로 연결을 검증합니다
-			auto verified = redis_client_->set("taskforge:healthcheck", "ok", 5);
-			if (verified)
+			return std::unexpected("shutdown requested during Redis startup");
+		}
+		if (attempt > 1 && steady_clock::now() + attempt_budget > deadline)
+		{
+			break;
+		}
+		try
+		{
+			redis_client_ = std::make_unique<sw::redis::Redis>(options, pool);
+			redis_client_->set("taskforge:healthcheck", "ok", seconds(5));
+			if (termination_pending())
+			{
+				return std::unexpected("shutdown requested during Redis startup");
+			}
+			auto catalog = upload_task_catalog();
+			if (catalog)
 			{
 				Logger::handle().write(LogTypes::Information, std::format("redis connected: {}:{}", configurations_->redis_host(), configurations_->redis_port()));
-
 				return {};
 			}
-
-			last_error = verified.error();
+			last_error = catalog.error();
 		}
-		else
+		catch (const sw::redis::Error& error)
 		{
-			last_error = connected.error();
+			last_error = error.what();
 		}
-
 		Logger::handle().write(LogTypes::Warning, std::format("redis connect attempt {}/{} failed: {}", attempt, redis_connect_attempts, last_error));
-		if (attempt < redis_connect_attempts)
+		auto retry_at = steady_clock::now() + backoff_with_jitter(attempt, redis_base_delay_ms, redis_max_delay_ms);
+		if (attempt == redis_connect_attempts || retry_at + attempt_budget > deadline)
 		{
-			std::this_thread::sleep_for(backoff_with_jitter(attempt, redis_base_delay_ms, redis_max_delay_ms));
+			break;
+		}
+		while (steady_clock::now() < retry_at && !termination_pending())
+		{
+			std::this_thread::sleep_for(milliseconds(25));
 		}
 	}
-
 	return std::unexpected(last_error);
 }
 
@@ -320,10 +341,9 @@ auto TaskForgeWorker::upload_task_catalog(void) -> std::expected<void, std::stri
 	document["tasks"] = catalog;
 	document["updated_at"] = current_utc_timestamp();
 
-	auto uploaded = redis_client_->set(MessageValidation::task_catalog_key, boost::json::serialize(document));
-	if (!uploaded)
+	if (!redis_client_->set(MessageValidation::task_catalog_key, boost::json::serialize(document)))
 	{
-		return std::unexpected(uploaded.error());
+		return std::unexpected("cannot upload task catalog");
 	}
 
 	Logger::handle().write(LogTypes::Information, std::format("task catalog uploaded: {} tasks", catalog.size()));
@@ -335,6 +355,10 @@ auto TaskForgeWorker::make_client_config(void) const -> Aws::Client::ClientConfi
 {
 	Aws::Client::ClientConfiguration config;
 	config.region = configurations_->aws_region().c_str();
+	config.connectTimeoutMs = 1000;
+	config.requestTimeoutMs = 5000;
+	config.httpRequestTimeoutMs = 5000;
+	config.retryStrategy = Aws::MakeShared<Aws::Client::DefaultRetryStrategy>("TaskForge", 0);
 
 	if (!configurations_->aws_endpoint().empty())
 	{
@@ -373,6 +397,8 @@ auto TaskForgeWorker::connect_aws_service(void) -> std::expected<void, std::stri
 	consume_config.wait_time_seconds = configurations_->sqs_wait_time_seconds();
 	consume_config.visibility_timeout = configurations_->sqs_visibility_timeout();
 	consume_config.max_number_of_messages = configurations_->sqs_max_number_of_messages();
+	// 롱폴 대기 시간과 HTTP 응답 전송 시간을 모두 허용합니다.
+	config.requestTimeoutMs = config.httpRequestTimeoutMs = (consume_config.wait_time_seconds + 5) * 1000;
 
 	if (!configurations_->aws_access_key().empty())
 	{
@@ -442,7 +468,10 @@ auto TaskForgeWorker::dlq_backlog_monitor(void) -> std::expected<void, std::stri
 
 auto TaskForgeWorker::handle_message(const std::string& message_body) -> std::expected<void, std::string>
 {
-	Logger::handle().write(LogTypes::Debug, std::format("received message: {}", message_body));
+	if (!running_.load())
+	{
+		return std::unexpected("worker is stopping");
+	}
 
 	boost::json::value parsed_value;
 	try
@@ -787,20 +816,13 @@ auto TaskForgeWorker::handle_processing_failure(const std::string& job_id, const
 
 auto TaskForgeWorker::read_job_status(const std::string& job_id) -> std::expected<std::optional<std::string>, std::string>
 {
-	// RedisClient::get은 키 부재와 통신 오류를 모두 unexpected로 반환한다.
-	// transaction의 optional 응답으로 구분해야 장애를 빈 상태 문서로 오인하지 않는다.
-	auto replies = redis_client_->transaction_functions([&job_id](const std::shared_ptr<sw::redis::Transaction>& transaction) { transaction->get(job_id); });
-	if (!replies)
-	{
-		return std::unexpected(std::format("cannot read job status [{}]: {}", job_id, replies.error()));
-	}
 	try
 	{
-		return replies.value().get<sw::redis::OptionalString>(0);
+		return redis_client_->get(job_id);
 	}
 	catch (const sw::redis::Error& error)
 	{
-		return std::unexpected(std::format("cannot decode job status [{}]: {}", job_id, error.what()));
+		return std::unexpected(std::format("cannot read job status [{}]: {}", job_id, error.what()));
 	}
 }
 
@@ -846,10 +868,13 @@ auto TaskForgeWorker::set_job_status(const std::string& job_id, const std::strin
 	}
 	document["updated_at"] = current_utc_timestamp();
 
-	auto saved = redis_client_->set(job_id, boost::json::serialize(document), configurations_->redis_ttl_sec());
-	if (!saved)
+	try
 	{
-		return std::unexpected(std::format("cannot save job status [{}={}]: {}", job_id, status, saved.error()));
+		redis_client_->set(job_id, boost::json::serialize(document), std::chrono::seconds(configurations_->redis_ttl_sec()));
+	}
+	catch (const sw::redis::Error& error)
+	{
+		return std::unexpected(std::format("cannot save job status [{}={}]: {}", job_id, status, error.what()));
 	}
 	return {};
 }
