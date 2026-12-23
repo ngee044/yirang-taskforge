@@ -94,10 +94,17 @@ def ready(lang: str) -> bool:
 
 
 def post(
-    lang: str, data: dict | bytes, expected: int = 202, key: str = "", chunked: bool = False, *, error_code: str = ""
+    lang: str,
+    data: dict | bytes,
+    expected: int = 202,
+    key: str = "",
+    chunked: bool = False,
+    *,
+    error_code: str = "",
+    content_type: str = "application/json",
 ) -> dict:
     body = data if isinstance(data, bytes) else json.dumps(data).encode()
-    headers = {"content-type": "application/json"}
+    headers = {"content-type": content_type}
     if key:
         headers["Idempotency-Key"] = key
     conn = http.client.HTTPConnection(f"{prefix}-{lang}", ports[lang], timeout=12)
@@ -219,12 +226,16 @@ def boundaries(lang: str) -> None:
     post(lang, with_files("a.txt"), 500, key)
     db.delete("taskforge:request:" + key)
     key = str(uuid.uuid4())
-    data = json.dumps(with_files("valid")).encode()
+    request = json.dumps(with_files("valid"))
+    post(lang, request.encode("utf-16-le"), 400, content_type="application/json; charset=utf-16le")
+    post(lang, request.encode("utf-32-be"), 400, chunked=True)
+    job = post(lang, request.encode("utf-8-sig"), key=key)["job_id"]
+    data = request.encode()
     for chunked in (False, True):
         for size in (65535, 65536, 65537):
             response = post(lang, data.ljust(size, b" "), 413 if size > 65536 else 202, key, chunked)
             if size <= 65536:
-                job = response["job_id"]
+                assert response["job_id"] == job
     db.zrem("taskforge:dispatch", job)
     db.delete(job, "taskforge:pending:" + job, "taskforge:request:" + key)
     assert stored_jobs() == before and len(calls) == initial + 5
@@ -322,6 +333,24 @@ def uploads() -> None:
     print("PASS: 15 cross-language admissions, conflict, partial expiry, S3 cleanup")
 
 
+def expired_dispatch() -> None:
+    key = str(uuid.uuid4())
+    data = {"task_name": "success", "arguments": ["disconnected"]}
+    created = post("go", data, key=key)
+    job = created["job_id"]
+    pending = "taskforge:pending:" + job
+    entry = json.loads(db.get(pending))
+    # 대기 중 워커가 장기간 중단된 상황을 재현합니다.
+    entry["publish_until"] = int(time.time()) - 1
+    db.set(pending, json.dumps(entry))
+    db.zadd("taskforge:dispatch", {job: 0})
+    wait(lambda: status(job).get("status") == "failed", "publication expiry")
+    assert status(job)["failure_reason"] == "queue delivery unconfirmed"
+    assert not db.exists(pending) and db.zscore("taskforge:dispatch", job) is None
+    assert post("python", data, key=key) == created and calls.count(job) == 1
+    print("PASS: expired queue dispatch terminated without creating a second job")
+
+
 def main() -> None:
     for lang in ports:
         wait(lambda lang=lang: ready(lang), f"API {lang}")
@@ -333,6 +362,7 @@ def main() -> None:
             for lang in ports:
                 boundaries(lang)
             uploads()
+            expired_dispatch()
         finally:
             proxy.shutdown()
             thread.join()

@@ -2,6 +2,7 @@
 package handlers
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
@@ -53,6 +54,8 @@ func (h *JobsHandler) Create(c *gin.Context) {
 		response.Error(c, http.StatusRequestEntityTooLarge, "request_too_large", "request exceeds 65536 bytes")
 		return
 	}
+	// Match the other parsers' UTF-8 BOM handling after counting all request bytes.
+	body = bytes.TrimPrefix(body, []byte("\xef\xbb\xbf"))
 	if err != nil || !json.Valid(body) || !validUnicode(body) {
 		response.Error(c, http.StatusBadRequest, "invalid_request", "request body is invalid")
 		return

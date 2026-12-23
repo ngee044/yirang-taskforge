@@ -29,7 +29,8 @@ export class JobsController {
     @Req() request: RawBodyRequest<Request>,
     @Headers('idempotency-key') requestKey?: string,
   ): Promise<Envelope<CreateJobResult>> {
-    if (!request.rawBody || !isUtf8(request.rawBody))
+    // UTF-16으로 인코딩한 ASCII JSON은 NUL을 포함해도 isUtf8을 통과합니다.
+    if (!request.rawBody || !isUtf8(request.rawBody) || request.rawBody.includes(0))
       throw new BadRequestException('request must be valid UTF-8');
     const suffix =
       dto.task_name === 'wordcount'
