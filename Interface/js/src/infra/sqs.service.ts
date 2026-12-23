@@ -27,6 +27,8 @@ export class SqsService {
 
     this.client = new SQSClient({
       region: config.get('awsRegion', { infer: true }),
+      // 첫 송신의 결과가 불명확하면 워커가 동일한 작업 ID로 재시도합니다.
+      maxAttempts: 1,
       // requestTimeout만 지정하면 @smithy/node-http-handler는 경고 로그만 남기고 계속 대기하므로
       // throwOnRequestTimeout으로 실제 중단시킨다
       requestHandler: new NodeHttpHandler({

@@ -15,6 +15,7 @@ from app.core.errors import CatalogNotFoundError, EnqueueError, IdempotencyConfl
 from app.schemas.jobs import CreateJobRequest, CreateJobResponse, UploadURL
 
 logger = logging.getLogger("taskforge")
+_PUBLICATION_WINDOW_SEC = 120
 
 
 @dataclass(frozen=True)
@@ -44,7 +45,7 @@ class StatusStore(Protocol):
 
     async def reserve(self, job: Admission) -> str: ...
 
-    async def finish(self, job: Admission, failure: str) -> None: ...
+    async def finish(self, job: Admission, failure: str) -> bool: ...
 
 
 class JobService:
@@ -65,6 +66,27 @@ class JobService:
         self._message_group_id = message_group_id
 
     async def create_job(self, request: CreateJobRequest, request_key: str = "") -> CreateJobResponse:
+        identity = {
+            "task_name": request.task_name,
+            "arguments": request.arguments,
+            "filenames": [file.filename for file in request.input_files],
+            "timeout_sec": request.timeout_sec or 0,
+        }
+
+        def previous_job(raw: str) -> CreateJobResponse:
+            previous = json.loads(raw)
+            response = previous.pop("result")
+            if previous != identity:
+                raise IdempotencyConflict("idempotency key already used for another request")
+            try:
+                return CreateJobResponse.model_validate(response)
+            except ValueError:
+                raise EnqueueError("invalid stored response") from None
+
+        if request_key:
+            request_key = f"taskforge:request:{request_key}"
+            if request.input_files and (existing := await self._store.get(request_key)):
+                return previous_job(existing)
         job_id = str(uuid.uuid4())
         started = datetime.now(UTC)
         now = started.strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -110,15 +132,9 @@ class JobService:
             "body": message,
             "group_id": self._message_group_id,
             "upload_until": start_sec + self._presign_ttl_sec if downloads else 0,
-            "publish_until": 0 if downloads else start_sec + 120,
+            "publish_until": 0 if downloads else start_sec + _PUBLICATION_WINDOW_SEC,
         }
-        identity = {
-            "task_name": request.task_name,
-            "arguments": request.arguments,
-            "filenames": [file.filename for file in request.input_files],
-            "timeout_sec": request.timeout_sec or 0,
-        }
-        min_ttl = 120 + (self._presign_ttl_sec if downloads else 0)
+        min_ttl = _PUBLICATION_WINDOW_SEC + 60 + (self._presign_ttl_sec if downloads else 0)
         job = Admission(
             job_id=job_id,
             status=json.dumps(status),
@@ -130,11 +146,7 @@ class JobService:
         )
         prior = await self._store.reserve(job)
         if prior:
-            previous = json.loads(prior)
-            response = previous.pop("result")
-            if previous != identity:
-                raise IdempotencyConflict("idempotency key already used for another request")
-            return CreateJobResponse.model_validate(response)
+            return previous_job(prior)
         if not downloads:
             try:
                 confirmed = await anyio.to_thread.run_sync(self._queue.enqueue, message, self._message_group_id, job_id)
@@ -144,20 +156,22 @@ class JobService:
                     failure_reason="queue rejected request",
                     updated_at=datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
                 )
-                await self._finish(job, json.dumps(status))
-                raise EnqueueError("queue rejected request") from exc
+                if await self._finish(job, json.dumps(status)):
+                    raise EnqueueError("queue rejected request") from exc
+                return result
             if confirmed:
                 await self._finish(job, "")
             else:
                 logger.warning("queue delivery unconfirmed [job_id=%s]", job_id)
         return result
 
-    async def _finish(self, job: Admission, failure: str) -> None:
+    async def _finish(self, job: Admission, failure: str) -> bool:
         try:
-            await self._store.finish(job, failure)
+            return await self._store.finish(job, failure)
         except Exception:
             # 워커가 원본 발행 기록을 회수합니다. 요청 키와 서명 URL은 기록하지 않습니다.
             logger.warning("dispatch confirmation deferred [job_id=%s]", job.job_id)
+            return False
 
     async def get_job(self, job_id: str) -> dict[str, object]:
         value = await self._store.get(job_id)

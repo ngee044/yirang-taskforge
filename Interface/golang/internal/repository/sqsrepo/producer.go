@@ -39,7 +39,7 @@ func (p *Producer) Enqueue(ctx context.Context, body, messageGroupID, jobID stri
 		MessageBody:            awssdk.String(body),
 		MessageGroupId:         awssdk.String(messageGroupID),
 		MessageDeduplicationId: awssdk.String(jobID),
-	})
+	}, func(options *sqs.Options) { options.RetryMaxAttempts = 1 })
 	if err != nil {
 		var response interface{ HTTPStatusCode() int }
 		if errors.As(err, &response) {

@@ -8,7 +8,9 @@ import (
 	"log/slog"
 	"math"
 	"net/http"
+	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
 	"github.com/gin-gonic/gin/binding"
@@ -51,7 +53,7 @@ func (h *JobsHandler) Create(c *gin.Context) {
 		response.Error(c, http.StatusRequestEntityTooLarge, "request_too_large", "request exceeds 65536 bytes")
 		return
 	}
-	if err != nil || !json.Valid(body) {
+	if err != nil || !json.Valid(body) || !validUnicode(body) {
 		response.Error(c, http.StatusBadRequest, "invalid_request", "request body is invalid")
 		return
 	}
@@ -167,6 +169,37 @@ func (h *JobsHandler) Get(c *gin.Context) {
 func validJobID(jobID string) bool {
 	_, err := uuid.Parse(jobID)
 	return err == nil
+}
+
+// encoding/json silently replaces unpaired surrogates. Inspect the escapes in
+// an already valid JSON document before that can change a filename or argument.
+func validUnicode(body []byte) bool {
+	if !utf8.Valid(body) {
+		return false
+	}
+	for i := 0; i < len(body); i++ {
+		if body[i] != '\\' {
+			continue
+		}
+		i++
+		if body[i] != 'u' {
+			continue
+		}
+		code, _ := strconv.ParseUint(string(body[i+1:i+5]), 16, 16)
+		i += 4
+		if code < 0xd800 || code > 0xdfff {
+			continue
+		}
+		if code > 0xdbff || i+6 >= len(body) || string(body[i+1:i+3]) != `\u` {
+			return false
+		}
+		low, _ := strconv.ParseUint(string(body[i+3:i+7]), 16, 16)
+		if low < 0xdc00 || low > 0xdfff {
+			return false
+		}
+		i += 6
+	}
+	return true
 }
 
 // validFilename rejects empty names and path traversal attempts.

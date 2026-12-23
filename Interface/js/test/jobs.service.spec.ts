@@ -21,6 +21,7 @@ interface FakeInfra {
 function makeService(options?: {
   enqueueFails?: boolean;
   unconfirmed?: boolean;
+  finishFails?: boolean;
   storeFails?: boolean;
 }): { service: JobsService } & FakeInfra {
   const sentBodies: string[] = [];
@@ -59,9 +60,10 @@ function makeService(options?: {
     }),
     finish: jest.fn((job: Admission, failure: string) => {
       calls.push('finish');
+      if (options?.finishFails) return Promise.reject(new Error('timeout'));
       stored.delete('pending');
       if (failure) stored.set(job.jobId, failure);
-      return Promise.resolve();
+      return Promise.resolve(true);
     }),
   };
 
@@ -148,6 +150,12 @@ describe('JobsService', () => {
 
   it('leaves unconfirmed deliveries for the worker', async () => {
     const { service, stored } = makeService({ unconfirmed: true });
+    const job = await service.createJob({ task_name: 'wordcount' });
+    expect(stored.get('pending')).toContain(job.job_id);
+  });
+
+  it('returns the reservation after a rejection with unconfirmed status', async () => {
+    const { service, stored } = makeService({ enqueueFails: true, finishFails: true });
     const job = await service.createJob({ task_name: 'wordcount' });
     expect(stored.get('pending')).toContain(job.job_id);
   });

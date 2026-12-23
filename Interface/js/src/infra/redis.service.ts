@@ -31,16 +31,18 @@ end
 return ''`;
 const FINISH = `
 if redis.call('GET', KEYS[2]) ~= ARGV[1] then return 0 end
-if ARGV[3] ~= '' and redis.call('GET', KEYS[1]) == ARGV[2] then
+if ARGV[3] ~= '' then
+    if redis.call('GET', KEYS[1]) ~= ARGV[2] then return 0 end
     redis.call('SET', KEYS[1], ARGV[3], 'KEEPTTL')
     if KEYS[4] and redis.call('GET', KEYS[4]) == ARGV[4] then redis.call('DEL', KEYS[4]) end
 end
 redis.call('DEL', KEYS[2])
-return redis.call('ZREM', KEYS[3], KEYS[1])`;
+redis.call('ZREM', KEYS[3], KEYS[1])
+return 1`;
 
 function keys(job: Admission): string[] {
   const names = [job.jobId, `taskforge:pending:${job.jobId}`, 'taskforge:dispatch'];
-  if (job.requestKey) names.push(`taskforge:request:${job.requestKey}`);
+  if (job.requestKey) names.push(job.requestKey);
   return names;
 }
 
@@ -88,9 +90,9 @@ export class RedisService implements OnApplicationShutdown {
     return prior;
   }
 
-  async finish(job: Admission, failure: string): Promise<void> {
+  async finish(job: Admission, failure: string): Promise<boolean> {
     const names = keys(job);
-    await this.client.eval(
+    const applied = await this.client.eval(
       FINISH,
       names.length,
       ...names,
@@ -99,6 +101,7 @@ export class RedisService implements OnApplicationShutdown {
       failure,
       job.replay,
     );
+    return applied === 1;
   }
 
   async ping(): Promise<void> {

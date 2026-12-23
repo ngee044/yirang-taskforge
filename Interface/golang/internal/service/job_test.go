@@ -44,12 +44,13 @@ func (f *fakeQueue) Enqueue(_ context.Context, body, group, jobID string) (bool,
 }
 
 type fakeStore struct {
-	values   map[string]string
-	job      Admission
-	finished bool
-	getErr   error
-	setErr   error
-	calls    *[]string
+	values    map[string]string
+	job       Admission
+	finished  bool
+	finishErr error
+	getErr    error
+	setErr    error
+	calls     *[]string
 }
 
 func newFakeStore() *fakeStore {
@@ -79,7 +80,10 @@ func (f *fakeStore) Reserve(_ context.Context, job Admission) (string, error) {
 	return "", nil
 }
 
-func (f *fakeStore) Finish(_ context.Context, job Admission, failure string) error {
+func (f *fakeStore) Finish(_ context.Context, job Admission, failure string) (bool, error) {
+	if f.finishErr != nil {
+		return false, f.finishErr
+	}
 	f.finished = true
 	if f.calls != nil {
 		*f.calls = append(*f.calls, "finish")
@@ -87,7 +91,7 @@ func (f *fakeStore) Finish(_ context.Context, job Admission, failure string) err
 	if failure != "" {
 		f.values[job.JobID] = failure
 	}
-	return nil
+	return true, nil
 }
 
 func newService(s3 *fakeS3, queue *fakeQueue, store *fakeStore) *JobService {
@@ -217,6 +221,16 @@ func TestIdempotentAdmission(t *testing.T) {
 	in.TimeoutSec = 5
 	if _, err := svc.CreateJob(context.Background(), in); !errors.Is(err, ErrConflict) || len(queue.ids) != 1 {
 		t.Fatalf("key conflict %v", err)
+	}
+}
+
+func TestRejectionWithUnconfirmedWriteKeepsJobID(t *testing.T) {
+	store := newFakeStore()
+	store.finishErr = context.DeadlineExceeded
+	svc := newService(&fakeS3{}, &fakeQueue{err: errors.New("rejected")}, store)
+	result, err := svc.CreateJob(context.Background(), CreateJobInput{TaskName: "wordcount"})
+	if err != nil || result.JobID != store.job.JobID || store.finished {
+		t.Fatalf("reservation missing: %v", err)
 	}
 }
 

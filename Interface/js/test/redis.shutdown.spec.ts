@@ -46,7 +46,7 @@ describe('Redis shutdown', () => {
       if (quit.mock.calls.length > 0) {
         return Promise.reject(new Error('Redis was closed before the request finished'));
       }
-      return Promise.resolve();
+      return Promise.resolve(true);
     });
 
     @Controller()

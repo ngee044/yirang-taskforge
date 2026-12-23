@@ -49,7 +49,7 @@ type QueueProducer interface {
 type StatusStore interface {
 	Get(ctx context.Context, key string) (value string, found bool, err error)
 	Reserve(ctx context.Context, job Admission) (prior string, err error)
-	Finish(ctx context.Context, job Admission, failure string) error
+	Finish(ctx context.Context, job Admission, failure string) (bool, error)
 }
 
 // JobService implements the create/get flows of the job API.
@@ -118,18 +118,34 @@ type queueDownloadS3 struct {
 	Method string `json:"method"`
 }
 
-// 계약 #2: Redis 상태 JSON의 초기(queued) 문서
-type initialStatus struct {
-	JobID      string `json:"job_id"`
-	TaskName   string `json:"task_name"`
-	Status     string `json:"status"`
-	EnqueuedAt string `json:"enqueued_at"`
-	UpdatedAt  string `json:"updated_at"`
+const publicationWindow = 120 * time.Second
+
+// 계약 #2: 접수 단계에서 API가 기록할 수 있는 상태입니다.
+type admissionStatus struct {
+	JobID         string `json:"job_id"`
+	TaskName      string `json:"task_name"`
+	Status        string `json:"status"`
+	EnqueuedAt    string `json:"enqueued_at"`
+	UpdatedAt     string `json:"updated_at"`
+	FailureReason string `json:"failure_reason,omitempty"`
 }
 
 // CreateJob reserves status and dispatch atomically. The worker releases jobs
 // with inputs after checking S3. Input-free jobs use the immediate send path.
 func (s *JobService) CreateJob(ctx context.Context, in CreateJobInput) (*CreateJobResult, error) {
+	requestKey := ""
+	if in.RequestKey != "" {
+		requestKey = "taskforge:request:" + in.RequestKey
+		if len(in.InputFiles) > 0 {
+			prior, found, err := s.store.Get(ctx, requestKey)
+			if err != nil {
+				return nil, err
+			}
+			if found {
+				return previousJob(prior, in)
+			}
+		}
+	}
 	jobID := uuid.NewString()
 	started := time.Now().UTC()
 	now := started.Format(time.RFC3339)
@@ -148,13 +164,14 @@ func (s *JobService) CreateJob(ctx context.Context, in CreateJobInput) (*CreateJ
 		downloads = append(downloads, queueDownloadS3{Bucket: s.s3.Bucket(), Key: key, Method: "GET"})
 	}
 
-	status, err := json.Marshal(initialStatus{
+	initial := admissionStatus{
 		JobID:      jobID,
 		TaskName:   in.TaskName,
 		Status:     "queued",
 		EnqueuedAt: now,
 		UpdatedAt:  now,
-	})
+	}
+	status, err := json.Marshal(initial)
 	if err != nil {
 		return nil, fmt.Errorf("marshal status: %w", err)
 	}
@@ -170,14 +187,14 @@ func (s *JobService) CreateJob(ctx context.Context, in CreateJobInput) (*CreateJ
 		return nil, fmt.Errorf("marshal queue message: %w", err)
 	}
 	result := CreateJobResult{JobID: jobID, UploadURLs: uploadURLs}
-	job := Admission{JobID: jobID, Status: string(status), RequestKey: in.RequestKey, TTL: s.statusTTL, DueMillis: started.Add(20 * time.Second).UnixMilli()}
-	uploadUntil, publishUntil := int64(0), started.Unix()+120
+	job := Admission{JobID: jobID, Status: string(status), RequestKey: requestKey, TTL: s.statusTTL, DueMillis: started.Add(20 * time.Second).UnixMilli()}
+	uploadUntil, publishUntil := int64(0), started.Add(publicationWindow).Unix()
 	if len(downloads) > 0 {
 		job.DueMillis = started.UnixMilli()
 		uploadUntil, publishUntil = started.Add(s.presignTTL).Unix(), 0
 	}
 	if job.TTL > 0 {
-		minTTL := 120 * time.Second
+		minTTL := publicationWindow + time.Minute
 		if len(downloads) > 0 {
 			minTTL += s.presignTTL
 		}
@@ -200,36 +217,52 @@ func (s *JobService) CreateJob(ctx context.Context, in CreateJobInput) (*CreateJ
 		return nil, fmt.Errorf("reserve job: %w", err)
 	}
 	if prior != "" {
-		var previous replayRecord
-		if err := json.Unmarshal([]byte(prior), &previous); err != nil {
-			return nil, fmt.Errorf("decode prior job: %w", err)
-		}
-		if previous.TaskName != in.TaskName || previous.TimeoutSec != in.TimeoutSec || !slices.Equal(previous.Arguments, in.Arguments) || !slices.Equal(previous.Filenames, in.InputFiles) {
-			return nil, ErrConflict
-		}
-		return &previous.Result, nil
+		return previousJob(prior, in)
 	}
 	if len(downloads) == 0 {
 		confirmed, sendErr := s.queue.Enqueue(ctx, string(message), s.groupID, jobID)
 		if confirmed || sendErr != nil {
 			failure := ""
 			if sendErr != nil {
-				failed, err := json.Marshal(map[string]string{"job_id": jobID, "task_name": in.TaskName, "status": "failed", "enqueued_at": now, "updated_at": time.Now().UTC().Format(time.RFC3339), "failure_reason": "queue rejected request"})
+				initial.Status = "failed"
+				initial.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+				initial.FailureReason = "queue rejected request"
+				failed, err := json.Marshal(initial)
 				if err != nil {
 					return nil, err
 				}
 				failure = string(failed)
 			}
 			// Finish the reservation even when the client has already disconnected.
-			if err := s.store.Finish(context.WithoutCancel(ctx), job, failure); err != nil {
+			applied, err := s.store.Finish(context.WithoutCancel(ctx), job, failure)
+			if err != nil {
 				slog.Warn("dispatch confirmation deferred", "job_id", jobID)
 			}
-			if sendErr != nil {
+			if applied && sendErr != nil {
 				return nil, fmt.Errorf("enqueue job: %w", sendErr)
 			}
 		}
 	}
 	return &result, nil
+}
+
+func previousJob(prior string, in CreateJobInput) (*CreateJobResult, error) {
+	var previous replayRecord
+	if err := json.Unmarshal([]byte(prior), &previous); err != nil {
+		return nil, fmt.Errorf("decode prior job: %w", err)
+	}
+	if previous.TaskName != in.TaskName || previous.TimeoutSec != in.TimeoutSec || !slices.Equal(previous.Arguments, in.Arguments) || !slices.Equal(previous.Filenames, in.InputFiles) {
+		return nil, ErrConflict
+	}
+	if _, err := uuid.Parse(previous.Result.JobID); err != nil || previous.Result.UploadURLs == nil || len(previous.Result.UploadURLs) != len(in.InputFiles) {
+		return nil, errors.New("invalid stored response")
+	}
+	for i, upload := range previous.Result.UploadURLs {
+		if upload.Filename != in.InputFiles[i] || upload.Method != "PUT" || upload.UploadURL == "" {
+			return nil, errors.New("invalid stored upload")
+		}
+	}
+	return &previous.Result, nil
 }
 
 // GetJob returns the raw status document stored by the worker.

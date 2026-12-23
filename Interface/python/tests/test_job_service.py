@@ -47,6 +47,7 @@ class FakeStore:
         self.values: dict[str, str] = {}
         self.job: Admission | None = None
         self.finished = False
+        self.stall = False
 
     async def get(self, key: str) -> str | None:
         return self.values.get(key)
@@ -58,10 +59,13 @@ class FakeStore:
         self.values[job.job_id] = job.status
         return ""
 
-    async def finish(self, job: Admission, failure: str) -> None:
+    async def finish(self, job: Admission, failure: str) -> bool:
+        if self.stall:
+            raise TimeoutError
         self.finished = True
         if failure:
             self.values[job.job_id] = failure
+        return True
 
 
 def make_service(
@@ -143,6 +147,13 @@ def test_unconfirmed_send_keeps_dispatch() -> None:
     result = asyncio.run(service.create_job(CreateJobRequest(task_name="wordcount")))
     assert store.job and store.job.job_id == result.job_id and store.job.pending
     assert not store.finished
+
+
+def test_rejection_with_uncertain_status_returns_job_id() -> None:
+    service, _, store = make_service(queue=FakeQueue(fail=True))
+    store.stall = True
+    result = asyncio.run(service.create_job(CreateJobRequest(task_name="wordcount")))
+    assert store.job and store.job.job_id == result.job_id and not store.finished
 
 
 def test_get_job_not_found() -> None:

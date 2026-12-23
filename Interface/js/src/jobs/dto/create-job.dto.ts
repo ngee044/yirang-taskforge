@@ -17,9 +17,12 @@ import {
   ValidateNested,
 } from 'class-validator';
 
+const VALID_UNICODE = /^[^\uD800-\uDFFF]*$/u;
+
 // 계약(docs/API.md)의 snake_case 필드명을 그대로 사용한다.
 export class InputFileDto {
   @IsString()
+  @Matches(VALID_UNICODE)
   @Length(1, 255)
   @NotEquals('.')
   @NotContains('\0', { message: 'filename must not contain NUL' })
@@ -31,6 +34,7 @@ export class InputFileDto {
 
 export class CreateJobDto {
   @IsString()
+  @Matches(VALID_UNICODE)
   @Length(1, 128)
   @NotContains('\0', { message: 'task_name must not contain NUL' })
   task_name!: string;
@@ -38,6 +42,7 @@ export class CreateJobDto {
   @ValidateIf((_, value: unknown) => value !== undefined)
   @IsArray()
   @IsString({ each: true })
+  @Matches(VALID_UNICODE, { each: true })
   @NotContains('\0', { each: true, message: 'arguments must not contain NUL' })
   @ArrayMaxSize(64)
   arguments?: string[];
@@ -45,7 +50,7 @@ export class CreateJobDto {
   @ValidateIf((_, value: unknown) => value !== undefined)
   @IsArray()
   @IsObject({ each: true })
-  @ArrayUnique((file: InputFileDto) => file.filename)
+  @ArrayUnique((file: InputFileDto | null) => file?.filename)
   @ValidateNested({ each: true })
   @Type(() => InputFileDto)
   @ArrayMaxSize(32)

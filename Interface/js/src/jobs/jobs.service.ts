@@ -14,6 +14,8 @@ import { S3Service } from '../infra/s3.service';
 import { SqsService } from '../infra/sqs.service';
 import { CreateJobDto } from './dto/create-job.dto';
 
+const PUBLICATION_WINDOW_SEC = 120;
+
 export interface UploadUrl {
   filename: string;
   upload_url: string;
@@ -64,6 +66,47 @@ export class JobsService {
     const now = utcNow();
 
     const inputFiles = dto.input_files ?? [];
+    const identity = {
+      task_name: dto.task_name,
+      arguments: dto.arguments ?? [],
+      filenames: inputFiles.map((file) => file.filename),
+      timeout_sec: dto.timeout_sec ?? 0,
+    };
+    const previousJob = (raw: string): CreateJobResult => {
+      const previous = JSON.parse(raw) as typeof identity & { result?: CreateJobResult };
+      if (
+        previous.task_name !== identity.task_name ||
+        previous.timeout_sec !== identity.timeout_sec ||
+        JSON.stringify(previous.arguments) !== JSON.stringify(identity.arguments) ||
+        JSON.stringify(previous.filenames) !== JSON.stringify(identity.filenames)
+      )
+        throw new IdempotencyConflict();
+      const result = previous.result;
+      if (
+        !result ||
+        typeof result.job_id !== 'string' ||
+        !isJobId(result.job_id) ||
+        !Array.isArray(result.upload_urls) ||
+        result.upload_urls.length !== inputFiles.length ||
+        result.upload_urls.some(
+          (item, i) =>
+            item?.filename !== inputFiles[i].filename ||
+            item.method !== 'PUT' ||
+            typeof item.upload_url !== 'string' ||
+            !item.upload_url,
+        )
+      ) {
+        throw new EnqueueError('invalid stored response');
+      }
+      return result;
+    };
+    if (requestKey) {
+      requestKey = `taskforge:request:${requestKey}`;
+      if (inputFiles.length) {
+        const existing = await this.redis.get(requestKey);
+        if (existing) return previousJob(existing);
+      }
+    }
     const uploadUrls: UploadUrl[] = [];
     const downloads: QueueMessage['download_s3'] = [];
     for (const inputFile of inputFiles) {
@@ -98,13 +141,7 @@ export class JobsService {
 
     const result = { job_id: jobId, upload_urls: uploadUrls };
     const body = JSON.stringify(message);
-    const identity = {
-      task_name: dto.task_name,
-      arguments: dto.arguments ?? [],
-      filenames: inputFiles.map((file) => file.filename),
-      timeout_sec: dto.timeout_sec ?? 0,
-    };
-    const minTtl = 120 + (downloads.length ? this.presignTtlSec : 0);
+    const minTtl = PUBLICATION_WINDOW_SEC + 60 + (downloads.length ? this.presignTtlSec : 0);
     const job: Admission = {
       jobId,
       status: JSON.stringify(status),
@@ -112,7 +149,7 @@ export class JobsService {
         body,
         group_id: this.messageGroupId,
         upload_until: downloads.length ? seconds + this.presignTtlSec : 0,
-        publish_until: downloads.length ? 0 : seconds + 120,
+        publish_until: downloads.length ? 0 : seconds + PUBLICATION_WINDOW_SEC,
       }),
       ttl: this.statusTtlSec ? Math.max(this.statusTtlSec, minTtl) : 0,
       dueMs: started + (downloads.length ? 0 : 20000),
@@ -120,25 +157,14 @@ export class JobsService {
       replay: requestKey ? JSON.stringify({ ...identity, result }) : '',
     };
     const prior = await this.redis.reserve(job);
-    if (prior) {
-      const previous = JSON.parse(prior) as typeof identity & { result: CreateJobResult };
-      if (
-        previous.task_name !== identity.task_name ||
-        previous.timeout_sec !== identity.timeout_sec ||
-        JSON.stringify(previous.arguments) !== JSON.stringify(identity.arguments) ||
-        JSON.stringify(previous.filenames) !== JSON.stringify(identity.filenames)
-      ) {
-        throw new IdempotencyConflict();
-      }
-      return previous.result;
-    }
+    if (prior) return previousJob(prior);
 
     if (!downloads.length) {
       let confirmed: boolean;
       try {
         confirmed = await this.sqs.enqueue(body, this.messageGroupId, jobId);
       } catch {
-        await this.finish(
+        const applied = await this.finish(
           job,
           JSON.stringify({
             ...status,
@@ -147,20 +173,22 @@ export class JobsService {
             updated_at: utcNow(),
           }),
         );
-        throw new EnqueueError('queue rejected request');
+        if (applied) throw new EnqueueError('queue rejected request');
+        return result;
       }
       if (confirmed) await this.finish(job, '');
       else this.logger.warn(`queue delivery unconfirmed [job_id=${jobId}]`);
     }
-    this.logger.log(`job accepted: ${jobId} task=${dto.task_name} inputs=${inputFiles.length}`);
+    this.logger.log(`job accepted: ${jobId} inputs=${inputFiles.length}`);
     return result;
   }
 
-  private async finish(job: Admission, failure: string): Promise<void> {
+  private async finish(job: Admission, failure: string): Promise<boolean> {
     try {
-      await this.redis.finish(job, failure);
+      return await this.redis.finish(job, failure);
     } catch {
       this.logger.warn(`dispatch confirmation deferred [job_id=${job.jobId}]`);
+      return false;
     }
   }
 

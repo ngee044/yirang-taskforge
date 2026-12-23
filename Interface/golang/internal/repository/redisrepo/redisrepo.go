@@ -43,7 +43,7 @@ func (r *Repository) Get(ctx context.Context, key string) (string, bool, error) 
 		return "", false, nil
 	}
 	if err != nil {
-		return "", false, fmt.Errorf("redis get %s: %w", key, err)
+		return "", false, fmt.Errorf("redis get: %w", err)
 	}
 	return value, true, nil
 }
@@ -65,17 +65,19 @@ return ''`
 
 const finishScript = `
 if redis.call('GET', KEYS[2]) ~= ARGV[1] then return 0 end
-if ARGV[3] ~= '' and redis.call('GET', KEYS[1]) == ARGV[2] then
+if ARGV[3] ~= '' then
+    if redis.call('GET', KEYS[1]) ~= ARGV[2] then return 0 end
     redis.call('SET', KEYS[1], ARGV[3], 'KEEPTTL')
     if KEYS[4] and redis.call('GET', KEYS[4]) == ARGV[4] then redis.call('DEL', KEYS[4]) end
 end
 redis.call('DEL', KEYS[2])
-return redis.call('ZREM', KEYS[3], KEYS[1])`
+redis.call('ZREM', KEYS[3], KEYS[1])
+return 1`
 
 func keys(job service.Admission) []string {
 	names := []string{job.JobID, "taskforge:pending:" + job.JobID, "taskforge:dispatch"}
 	if job.RequestKey != "" {
-		names = append(names, "taskforge:request:"+job.RequestKey)
+		names = append(names, job.RequestKey)
 	}
 	return names
 }
@@ -88,10 +90,11 @@ func (r *Repository) Reserve(ctx context.Context, job service.Admission) (string
 }
 
 // Finish only replaces the original queued document. A fast worker may already own it.
-func (r *Repository) Finish(ctx context.Context, job service.Admission, failure string) error {
+func (r *Repository) Finish(ctx context.Context, job service.Admission, failure string) (bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, operationTimeout)
 	defer cancel()
-	return r.client.Eval(ctx, finishScript, keys(job), job.Pending, job.Status, failure, job.Replay).Err()
+	changed, err := r.client.Eval(ctx, finishScript, keys(job), job.Pending, job.Status, failure, job.Replay).Int64()
+	return changed == 1, err
 }
 
 // Ping verifies connectivity.

@@ -14,9 +14,8 @@ class SQSRepository:
             "sqs",
             region_name=region,
             endpoint_url=endpoint_url or None,
-            # max_attempts는 botocore에서 "재시도 횟수"로 해석되어 총 시도가 1회 늘어난다.
-            # 총 시도 횟수를 직접 고정해 최악 응답 시간을 약 8초(2회 × (연결 2초 + 응답 2초))로 유계화한다.
-            config=BotoConfig(connect_timeout=2, read_timeout=2, retries={"total_max_attempts": 2}),
+            # 여러 번 송신하면 마지막 거절만으로 첫 시도의 결과를 판정할 수 없습니다.
+            config=BotoConfig(connect_timeout=2, read_timeout=2, retries={"total_max_attempts": 1}),
         )
 
     def enqueue(self, body: str, message_group_id: str, job_id: str) -> bool:
