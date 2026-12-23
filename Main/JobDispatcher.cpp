@@ -3,6 +3,7 @@
 #include "JobState.h"
 #include "Logger.h"
 #include "MessageValidation.h"
+#include "StorageKeys.h"
 
 #include <aws/s3/model/DeleteObjectRequest.h>
 #include <aws/s3/model/HeadObjectRequest.h>
@@ -16,7 +17,7 @@ using namespace Utilities;
 
 namespace
 {
-	constexpr char schedule[] = "taskforge:dispatch";
+	constexpr int64_t dispatch_lease_ms = 30000;
 	constexpr int publication_window_sec = 120;
 
 	// ZSET 점수를 다음 시도 시각으로 사용합니다. 도중에 워커가 종료돼도 항목이 남습니다.
@@ -71,13 +72,17 @@ JobDispatcher::JobDispatcher(
 {
 }
 
-auto JobDispatcher::inputs_ready(const std::vector<std::string>& keys, int64_t until) const -> std::expected<bool, std::string>
+auto JobDispatcher::inputs_ready(const std::vector<std::string>& keys, int64_t until, const std::function<bool()>& renew) const -> std::expected<bool, std::string>
 {
 	for (const auto& key : keys)
 	{
 		if (!running_.load())
 		{
 			return std::unexpected("worker stopping");
+		}
+		if (!renew())
+		{
+			return std::unexpected("dispatch lease lost");
 		}
 		Aws::S3::Model::HeadObjectRequest request;
 		request.SetBucket(config_.s3_bucket().c_str());
@@ -89,7 +94,7 @@ auto JobDispatcher::inputs_ready(const std::vector<std::string>& keys, int64_t u
 			{
 				return false;
 			}
-			return std::unexpected("cannot verify S3 input");
+			return std::unexpected(std::format("cannot verify S3 input (HTTP {})", static_cast<int>(reply.GetError().GetResponseCode())));
 		}
 		if (reply.GetResult().GetLastModified().Seconds() > until)
 		{
@@ -123,9 +128,8 @@ auto JobDispatcher::process_one(void) -> std::expected<bool, std::string>
 	try
 	{
 		const auto now = now_ms();
-		const auto lease_until = now + 30000;
-		const auto lease = std::to_string(lease_until);
-		const auto claimed = redis_.eval<sw::redis::OptionalString>(claim, { schedule }, { std::to_string(now), lease });
+		auto lease_until = now + dispatch_lease_ms;
+		const auto claimed = redis_.eval<sw::redis::OptionalString>(claim, { StorageKeys::dispatch }, { std::to_string(now), std::to_string(lease_until) });
 		if (!claimed)
 		{
 			return false;
@@ -135,10 +139,10 @@ auto JobDispatcher::process_one(void) -> std::expected<bool, std::string>
 		{
 			return std::unexpected("invalid dispatch ID");
 		}
-		const auto key = "taskforge:pending:" + id;
+		const auto key = StorageKeys::pending + id;
 		auto raw = redis_.get(key).value_or("");
 		auto update = [&](const std::string& next, int64_t due = 0) -> bool
-		{ return redis_.eval<long long>(advance, { schedule, id, key }, { lease, raw, next, std::to_string(due) }) != 0; };
+		{ return redis_.eval<long long>(advance, { StorageKeys::dispatch, id, key }, { std::to_string(lease_until), raw, next, std::to_string(due) }) != 0; };
 		if (raw.empty())
 		{
 			update("");
@@ -174,7 +178,7 @@ auto JobDispatcher::process_one(void) -> std::expected<bool, std::string>
 			updates["task_name"] = message.at("task").as_object().at("name");
 			updates["enqueued_at"] = message.at("enqueued_at");
 			updates["failure_reason"] = reason;
-			auto saved = state.save("failed", updates, raw, next);
+			auto saved = state.save("failed", updates, DispatchGuard{ raw, std::to_string(lease_until), next });
 			if (saved)
 			{
 				Logger::handle().write(LogTypes::Warning, std::format("dispatch [{}] failed: {}", id, reason));
@@ -183,10 +187,34 @@ auto JobDispatcher::process_one(void) -> std::expected<bool, std::string>
 		};
 		if (!cleanup && upload_until > 0)
 		{
-			const auto ready = inputs_ready(*keys, upload_until);
+			const auto ready = inputs_ready(*keys, upload_until,
+											[&]()
+											{
+												const auto current = now_ms();
+												if (lease_until - current > dispatch_lease_ms / 2)
+												{
+													return true;
+												}
+												const auto until = current + dispatch_lease_ms;
+												if (!update(raw, until))
+												{
+													return false;
+												}
+												lease_until = until;
+												return true;
+											});
 			if (!ready)
 			{
-				return std::unexpected(std::format("dispatch [{}]: {}", id, ready.error()));
+				if (now_ms() / 1000 <= upload_until || !running_.load())
+				{
+					return std::unexpected(std::format("dispatch [{}]: {}", id, ready.error()));
+				}
+				auto saved = expire("cannot verify S3 inputs before expiry", "");
+				if (!saved)
+				{
+					return std::unexpected(saved.error());
+				}
+				return true;
 			}
 			if (!*ready && now / 1000 <= upload_until)
 			{

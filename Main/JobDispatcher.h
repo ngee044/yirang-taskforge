@@ -8,6 +8,7 @@
 
 #include <atomic>
 #include <expected>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -20,7 +21,7 @@ public:
 	auto process_one(void) -> std::expected<bool, std::string>;
 
 private:
-	auto inputs_ready(const std::vector<std::string>& keys, int64_t until) const -> std::expected<bool, std::string>;
+	auto inputs_ready(const std::vector<std::string>& keys, int64_t until, const std::function<bool()>& renew) const -> std::expected<bool, std::string>;
 	auto delete_inputs(const std::vector<std::string>& keys) const -> std::expected<void, std::string>;
 
 	const Configurations& config_;

@@ -38,6 +38,7 @@ public:
 	auto redis_connect_timeout_ms(void) const -> int;
 	auto redis_command_timeout_ms(void) const -> int;
 	auto redis_startup_timeout_ms(void) const -> int;
+	auto redis_attempt_budget_ms(void) const -> int64_t;
 
 	auto aws_region(void) const -> std::string;
 	auto aws_access_key(void) const -> std::string;

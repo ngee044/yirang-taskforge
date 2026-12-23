@@ -1,4 +1,5 @@
 #include "CompletionStore.h"
+#include "StorageKeys.h"
 
 #include <aws/core/utils/memory/stl/AWSStringStream.h>
 #include <aws/s3/model/GetObjectRequest.h>
@@ -9,7 +10,7 @@
 
 namespace
 {
-	auto receipt_path(const std::string& id) -> std::string { return std::format("taskforge/receipts/{}.json", id); }
+	auto receipt_path(const std::string& id) -> std::string { return std::format("{}{}.json", StorageKeys::receipts, id); }
 }
 
 CompletionStore::CompletionStore(const Aws::S3::S3Client& client, std::string bucket) : client_(client), bucket_(std::move(bucket)) {}

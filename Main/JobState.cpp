@@ -1,4 +1,5 @@
 #include "JobState.h"
+#include "StorageKeys.h"
 
 #include <ctime>
 #include <format>
@@ -12,7 +13,7 @@ namespace
 local old = redis.call('GET', KEYS[1])
 local owner = redis.call('GET', KEYS[2])
 local pending = redis.call('GET', KEYS[3])
-if ARGV[7] ~= '' and pending ~= ARGV[7] then return 0 end
+if ARGV[7] ~= '' and (pending ~= ARGV[7] or redis.call('ZSCORE', KEYS[4], KEYS[1]) ~= ARGV[9]) then return 0 end
 if old and old ~= ARGV[1] then return 0 end
 if not old and ARGV[1] ~= '' and owner ~= ARGV[5] then return 0 end
 if ARGV[2] == 'running' then
@@ -48,6 +49,27 @@ return redis.call('EXPIRE', KEYS[1], ARGV[2])
 
 JobState::JobState(sw::redis::Redis& redis, const Configurations& config, std::string job_id) : redis_(redis), config_(config), id_(std::move(job_id)) {}
 
+JobState::~JobState(void)
+{
+	if (token_.empty())
+	{
+		return;
+	}
+	try
+	{
+		// 종료 또는 예외로 원본을 보류한 경우 자신의 임대만 해제합니다.
+		redis_.eval<long long>(R"(
+if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end
+return 0
+)",
+							   { StorageKeys::lease + id_ }, { token_ });
+	}
+	catch (const std::exception&)
+	{
+		// 저장소가 응답하지 않아도 임대는 자동으로 만료됩니다.
+	}
+}
+
 auto JobState::id(void) const -> const std::string& { return id_; }
 
 auto JobState::timestamp(void) -> std::string
@@ -69,8 +91,14 @@ auto JobState::load(void) -> std::expected<std::string, std::string>
 		{
 			return std::string{};
 		}
-		document_ = boost::json::parse(*original_).as_object();
-		return std::string(document_.at("status").as_string().c_str());
+		boost::system::error_code parse_error;
+		auto parsed = boost::json::parse(*original_, parse_error);
+		if (!parse_error && parsed.is_object())
+		{
+			document_ = std::move(parsed.as_object());
+		}
+		const auto* status = document_.if_contains("status");
+		return status && status->is_string() ? std::string(status->as_string().c_str()) : std::string{};
 	}
 	catch (const std::exception& error)
 	{
@@ -78,8 +106,7 @@ auto JobState::load(void) -> std::expected<std::string, std::string>
 	}
 }
 
-auto JobState::save(const std::string& status, const boost::json::object& updates, const std::string& expected_pending, const std::string& cleanup)
-	-> std::expected<void, std::string>
+auto JobState::save(const std::string& status, const boost::json::object& updates, const DispatchGuard& dispatch) -> std::expected<void, std::string>
 {
 	document_["job_id"] = id_;
 	document_["status"] = status;
@@ -103,11 +130,12 @@ auto JobState::save(const std::string& status, const boost::json::object& update
 			token_ = std::format("{:08x}{:08x}{:08x}{:08x}", random(), random(), random(), random());
 		}
 		auto next = boost::json::serialize(document_);
-		auto changed = redis_.eval<long long>(
-			transition, { id_, "taskforge:lease:" + id_, "taskforge:pending:" + id_, "taskforge:dispatch" },
-			{ original_.value_or(""), status, next, std::to_string(config_.redis_ttl_sec()), token_, lease_seconds(config_), expected_pending, cleanup });
+		auto changed = redis_.eval<long long>(transition, { id_, StorageKeys::lease + id_, StorageKeys::pending + id_, StorageKeys::dispatch },
+											  { original_.value_or(""), status, next, std::to_string(config_.redis_ttl_sec()), token_, lease_seconds(config_),
+												dispatch.pending, dispatch.cleanup, dispatch.score });
 		if (!changed)
 		{
+			token_.clear();
 			return std::unexpected(std::format("job [{}] status or lease changed", id_));
 		}
 		original_ = std::move(next);
@@ -124,6 +152,8 @@ auto JobState::save(const std::string& status, const boost::json::object& update
 	}
 }
 
+auto JobState::has_lease(void) const -> bool { return !token_.empty(); }
+
 auto JobState::refresh(bool force) -> std::expected<void, std::string>
 {
 	if (!force && std::chrono::steady_clock::now() < refresh_at_)
@@ -132,8 +162,9 @@ auto JobState::refresh(bool force) -> std::expected<void, std::string>
 	}
 	try
 	{
-		if (!redis_.eval<long long>(renew, { "taskforge:lease:" + id_ }, { token_, lease_seconds(config_) }))
+		if (!redis_.eval<long long>(renew, { StorageKeys::lease + id_ }, { token_, lease_seconds(config_) }))
 		{
+			token_.clear();
 			return std::unexpected(std::format("job [{}] lost its lease", id_));
 		}
 		refresh_at_ = std::chrono::steady_clock::now() + std::chrono::seconds(20LL + (force ? config_.default_timeout_sec() : 0));
@@ -141,6 +172,7 @@ auto JobState::refresh(bool force) -> std::expected<void, std::string>
 	}
 	catch (const sw::redis::Error& error)
 	{
+		token_.clear();
 		return std::unexpected(std::format("cannot renew job lease [{}]: {}", id_, error.what()));
 	}
 }

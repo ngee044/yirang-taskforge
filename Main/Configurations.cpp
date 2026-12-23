@@ -87,6 +87,12 @@ auto Configurations::redis_command_timeout_ms(void) const -> int { return redis_
 
 auto Configurations::redis_startup_timeout_ms(void) const -> int { return redis_startup_timeout_ms_; }
 
+auto Configurations::redis_attempt_budget_ms(void) const -> int64_t
+{
+	// TCP 연결, SELECT(필요 시), 상태 확인과 카탈로그 저장을 포함합니다.
+	return redis_connect_timeout_ms_ + (redis_db_index_ == 0 ? 2LL : 3LL) * redis_command_timeout_ms_;
+}
+
 auto Configurations::aws_region(void) const -> std::string { return aws_region_; }
 
 auto Configurations::aws_access_key(void) const -> std::string { return aws_access_key_; }
@@ -131,8 +137,7 @@ auto Configurations::validate_required(void) const -> std::expected<void, std::s
 		return std::unexpected("s3_bucket is required");
 	}
 
-	if (redis_connect_timeout_ms_ <= 0 || redis_command_timeout_ms_ <= 0 || redis_startup_timeout_ms_ <= 0
-		|| redis_connect_timeout_ms_ + (redis_db_index_ == 0 ? 2LL : 3LL) * redis_command_timeout_ms_ > redis_startup_timeout_ms_)
+	if (redis_connect_timeout_ms_ <= 0 || redis_command_timeout_ms_ <= 0 || redis_startup_timeout_ms_ <= 0 || redis_attempt_budget_ms() > redis_startup_timeout_ms_)
 	{
 		return std::unexpected("Redis timeouts must be positive and allow one startup attempt");
 	}

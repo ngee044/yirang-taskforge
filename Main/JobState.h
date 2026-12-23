@@ -10,18 +10,26 @@
 #include <optional>
 #include <string>
 
+struct DispatchGuard
+{
+	std::string pending;
+	std::string score;
+	std::string cleanup;
+};
+
 // 한 메시지를 처리하는 동안 읽은 상태와 실행 임대를 함께 관리합니다.
 class JobState
 {
 public:
 	JobState(sw::redis::Redis& redis, const Configurations& config, std::string job_id);
+	~JobState(void);
 	JobState(const JobState&) = delete;
 	auto operator=(const JobState&) -> JobState& = delete;
 
 	auto id(void) const -> const std::string&;
 	auto load(void) -> std::expected<std::string, std::string>;
-	auto save(const std::string& status, const boost::json::object& updates, const std::string& expected_pending = "", const std::string& cleanup = "")
-		-> std::expected<void, std::string>;
+	auto save(const std::string& status, const boost::json::object& updates, const DispatchGuard& dispatch = {}) -> std::expected<void, std::string>;
+	auto has_lease(void) const -> bool;
 	auto refresh(bool force = false) -> std::expected<void, std::string>;
 	static auto timestamp(void) -> std::string;
 

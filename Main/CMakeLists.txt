@@ -12,6 +12,7 @@ set(HEADER_FILES
 	JobDispatcher.h
 	JobState.h
 	MessageValidation.h
+	StorageKeys.h
 	TaskDLQ.h
 	TaskExecutor.h
 	TaskForgeWorker.h

@@ -213,11 +213,12 @@ auto TaskForgeWorker::stop(void) -> void
 {
 	{
 		std::scoped_lock<std::mutex> lock(stop_mutex_);
-		bool expected = true;
-		if (!running_.compare_exchange_strong(expected, false))
+		if (!running_.load())
 		{
 			return;
 		}
+		drain_deadline_ = std::chrono::steady_clock::now() + std::chrono::seconds(35);
+		running_.store(false);
 	}
 	stop_condition_.notify_all();
 
@@ -267,8 +268,7 @@ auto TaskForgeWorker::connect_redis(void) -> std::expected<void, std::string>
 	pool.wait_timeout = options.socket_timeout;
 
 	const auto deadline = steady_clock::now() + milliseconds(configurations_->redis_startup_timeout_ms());
-	// TCP 연결, SELECT(필요 시), 상태 확인과 카탈로그 저장을 마칠 예산을 확보합니다.
-	const auto attempt_budget = options.connect_timeout + (options.db == 0 ? 2 : 3) * options.socket_timeout;
+	const auto attempt_budget = milliseconds(configurations_->redis_attempt_budget_ms());
 	std::string last_error;
 	for (int attempt = 1; attempt <= redis_connect_attempts; ++attempt)
 	{
@@ -581,8 +581,16 @@ auto TaskForgeWorker::process_job(JobState& state, const boost::json::object& me
 	}
 
 	auto downloaded = download_inputs(state, message, temp_dir.inputs());
+	if (!running_.load())
+	{
+		return std::unexpected("worker stopped during download");
+	}
 	if (!downloaded)
 	{
+		if (!state.has_lease())
+		{
+			return downloaded;
+		}
 		return handle_processing_failure(state, message_body, downloaded.error());
 	}
 
@@ -623,6 +631,10 @@ auto TaskForgeWorker::process_job(JobState& state, const boost::json::object& me
 	auto uploaded = upload_outputs(state, output_prefix, temp_dir.outputs());
 	if (!uploaded)
 	{
+		if (!state.has_lease() || !running_.load())
+		{
+			return std::unexpected(uploaded.error());
+		}
 		return handle_processing_failure(state, message_body, uploaded.error());
 	}
 
@@ -733,7 +745,9 @@ auto TaskForgeWorker::download_inputs(JobState& state, const boost::json::object
 			}
 
 			last_error = downloaded.error();
-			Logger::handle().write(LogTypes::Warning, std::format("s3 download attempt {}/{} failed [{}]: {}", attempt, s3_download_attempts, object_key, last_error));
+			Logger::handle().write(LogTypes::Warning,
+								   std::format("s3 download attempt {}/{} failed [{}]: {}", attempt, s3_download_attempts,
+											   boost::json::serialize(boost::json::string(object_key)), boost::json::serialize(boost::json::string(last_error))));
 			if (attempt < s3_download_attempts)
 			{
 				std::unique_lock lock(stop_mutex_);
@@ -763,6 +777,10 @@ auto TaskForgeWorker::upload_outputs(JobState& state, const std::string& output_
 			continue;
 		}
 
+		if (!running_.load() && std::chrono::steady_clock::now() >= drain_deadline_)
+		{
+			return std::unexpected("worker shutdown budget exhausted during output upload");
+		}
 		auto lease = state.refresh();
 		if (!lease)
 		{
@@ -792,7 +810,7 @@ auto TaskForgeWorker::upload_outputs(JobState& state, const std::string& output_
 auto TaskForgeWorker::fail_without_retry(JobState& state, const boost::json::object& message, const std::string& reason) -> std::expected<void, std::string>
 {
 	const auto& job_id = state.id();
-	Logger::handle().write(LogTypes::Error, std::format("job [{}] failed without retry: {}", job_id, reason));
+	Logger::handle().write(LogTypes::Error, std::format("job [{}] failed without retry: {}", job_id, boost::json::serialize(boost::json::string(reason))));
 
 	boost::json::object updates = contract_fields(message);
 	updates["failure_reason"] = reason;
@@ -810,7 +828,7 @@ auto TaskForgeWorker::fail_without_retry(JobState& state, const boost::json::obj
 auto TaskForgeWorker::handle_processing_failure(JobState& state, const std::string& message_body, const std::string& reason) -> std::expected<void, std::string>
 {
 	const auto& job_id = state.id();
-	Logger::handle().write(LogTypes::Error, std::format("job [{}] failed: {}", job_id, reason));
+	Logger::handle().write(LogTypes::Error, std::format("job [{}] failed: {}", job_id, boost::json::serialize(boost::json::string(reason))));
 	boost::json::object republish;
 	try
 	{
