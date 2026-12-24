@@ -1,3 +1,4 @@
+#include "JsonText.h"
 #include "MessageValidation.h"
 #include "TaskDLQ.h"
 #include "TaskExecutor.h"
@@ -12,6 +13,8 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
+#include <vector>
 
 #include <pthread.h>
 #include <sys/resource.h>
@@ -65,6 +68,17 @@ namespace
 		auto invalid = message;
 		invalid["output_prefix"] = "taskforge/receipts/";
 		require(!MessageValidation::validate_request(invalid), "reserved receipt path accepted as task output");
+		for (const auto& path : { "/", "/a/", "a//b/", "a/./b/", "a/../b/", "taskforge//receipts/", "x/../taskforge/receipts/" })
+		{
+			invalid["output_prefix"] = path;
+			require(!MessageValidation::validate_request(invalid), "output path rewritten by the SDK accepted");
+		}
+		for (const auto& path : { "reports", "a/b-", "a.b/..c/.d/" })
+		{
+			auto valid = message;
+			valid["output_prefix"] = path;
+			require(MessageValidation::validate_request(valid).has_value(), "valid output prefix rejected");
+		}
 		invalid = message;
 		invalid["task"].as_object()["name"] = boost::json::parse(R"("wordcount\u0000other")");
 		require(!MessageValidation::validate_request(invalid), "truncated task name accepted");
@@ -116,16 +130,48 @@ namespace
 		args.push_back("");
 		require(!MessageValidation::validate_request(bounded), "too many arguments");
 
-		for (const auto& key : { "a/", "a/.", "a/..", "b/file" })
+		for (const auto& key : { "a/", "a/.", "a/..", "b/file", "/c", "a//c", "a/./c", "a/../c" })
 		{
 			invalid = message;
 			input["key"] = key;
 			invalid["download_s3"].as_array().push_back(input);
-			require(!MessageValidation::validate_request(invalid), "invalid or duplicate local filename accepted");
+			require(!MessageValidation::validate_request(invalid), "invalid object key or duplicate local filename accepted");
 		}
 		invalid = message;
 		invalid["download_s3"].as_array()[0].as_object()["key"] = boost::json::parse(R"("a/file\u0000x")");
 		require(!MessageValidation::validate_request(invalid), "truncated object key accepted");
+	}
+
+	auto test_json_text(void) -> void
+	{
+		const std::string replacement = "\xEF\xBF\xBD";
+		const std::vector<std::pair<std::string, std::string>> cases{
+			{ "한글 🙂 \n\"", "한글 🙂 \n\"" },
+			{ "a\xFF"
+			  "b",
+			  "a" + replacement + "b" },
+			// 잘린 문자, 과잉 인코딩, 서로게이트, U+10FFFF 초과
+			{ "\xEA\xB0", replacement + replacement },
+			{ "\xC0\xAF", replacement + replacement },
+			{ "\xED\xA0\x80", replacement + replacement + replacement },
+			{ "\xF4\x90\x80\x80", replacement + replacement + replacement + replacement },
+			// 뒤따르는 따옴표까지 지우면 JSON 구조가 깨집니다.
+			{ "\xE2\"", replacement + "\"" },
+		};
+		for (const auto& [raw, expected] : cases)
+		{
+			boost::json::object document;
+			document["value"] = raw;
+			const auto text = JsonText::serialize(document);
+			require(JsonText::is_utf8(raw) == (raw == expected), "UTF-8 validity misjudged");
+			require(boost::json::parse(text).as_object().at("value").as_string() == expected, "invalid UTF-8 was not replaced");
+		}
+
+		boost::system::error_code error;
+		auto legacy = JsonText::parse("{\"status\":\"done\",\"stdout_tail\":\"\xFF\"}", error);
+		require(!error && legacy.as_object().at("status").as_string() == "done", "document written by an older worker rejected");
+		JsonText::parse("not-json", error);
+		require(error.failed(), "malformed document accepted");
 	}
 
 	auto test_dlq(void) -> void
@@ -243,6 +289,10 @@ auto main(int argc, char* argv[]) -> int
 		if (group == "validation")
 		{
 			test_validation();
+		}
+		else if (group == "json_text")
+		{
+			test_json_text();
 		}
 		else if (group == "dlq")
 		{

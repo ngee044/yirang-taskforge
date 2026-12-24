@@ -23,6 +23,7 @@ public:
 				  const std::atomic<bool>& running);
 
 	auto process_one(void) -> std::expected<bool, std::string>;
+	auto check_queue(void) const -> std::expected<void, std::string>;
 	auto send_message(const std::string& body, const std::string& group, const std::string& deduplication_id) const -> std::expected<void, std::string>;
 
 private:
