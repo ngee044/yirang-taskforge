@@ -82,7 +82,7 @@ def main() -> None:
             "dlq_try_count": tries,
         }
         url = f"http://{LOCALSTACK}:4566/000000000000/{worker}.fifo"
-        options = ["--message-group-id", "transfer", "--message-deduplication-id", job]
+        options = ["--message-group-id", "request", "--message-deduplication-id", job]
         aws("sqs", "send-message", "--queue-url", url, "--message-body", json.dumps(message), *options)
         return job
 

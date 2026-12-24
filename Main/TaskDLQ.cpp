@@ -50,7 +50,7 @@ auto TaskDLQ::record_failure(const std::string& job_id, const std::string& reque
 		}
 		catch (const std::exception&)
 		{
-			// 손상된 캐시는 무시하고 메시지에 남은 횟수를 사용합니다.
+			// 손상된 캐시는 무시하고 전달받은 횟수를 사용합니다.
 		}
 	}
 
