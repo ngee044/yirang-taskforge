@@ -121,6 +121,8 @@ class JobService:
             },
             ensure_ascii=False,
         )
+        # SQS는 본문에 U+FFFE·U+FFFF를 허용하지 않으므로 JSON 이스케이프로 전달한다
+        message = message.replace("\ufffe", "\\ufffe").replace("\uffff", "\\uffff")
 
         result = CreateJobResponse(job_id=job_id, upload_urls=upload_urls)
         start_sec = int(started.timestamp())

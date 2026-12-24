@@ -121,6 +121,16 @@ def test_create_job_builds_contract_message() -> None:
     assert status["task_name"] == "wordcount"
 
 
+def test_queue_message_escapes_characters_rejected_by_sqs() -> None:
+    service, queue, _ = make_service()
+    arguments = ["a\ufffe\uffffb", "<한글>"]
+    asyncio.run(service.create_job(CreateJobRequest(task_name="wordcount", arguments=arguments)))
+
+    body = queue.bodies[0]
+    assert "\ufffe" not in body and "\uffff" not in body
+    assert json.loads(body)["task"]["arguments"] == arguments
+
+
 def test_create_job_queue_rejection_raises_domain_error() -> None:
     service, _, store = make_service(queue=FakeQueue(fail=True))
 
