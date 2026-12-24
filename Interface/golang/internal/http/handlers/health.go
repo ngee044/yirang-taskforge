@@ -28,9 +28,9 @@ func NewHealthHandler(probes map[string]Pinger) *HealthHandler {
 // Liveness handles GET /healthz.
 func (h *HealthHandler) Liveness(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{
-		"status": "ok",
-		"uptime": time.Since(h.startedAt).String(),
-		"time":   time.Now().UTC().Format(time.RFC3339),
+		"status":     "ok",
+		"uptime_sec": time.Since(h.startedAt).Seconds(),
+		"time":       time.Now().UTC().Format(time.RFC3339),
 	})
 }
 
