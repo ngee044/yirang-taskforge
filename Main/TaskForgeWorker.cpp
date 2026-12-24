@@ -1059,10 +1059,10 @@ auto TaskForgeWorker::handle_processing_failure(JobState& state,
 {
 	const auto& job_id = state.id();
 	Logger::handle().write(LogTypes::Error, std::format("job [{}] failed: {}", job_id, JsonText::serialize(boost::json::string(reason))));
-	// 재시도 횟수의 SSOT는 메시지의 dlq_try_count입니다. 이 값을 판독하지 않으면
-	// 로컬 DLQ 파일이 소실된 인스턴스에서 카운트가 리셋되고, 이미 사용한 dedup ID를
+	// 재시도 횟수는 메시지, 상태 문서, 로컬 DLQ 파일 중 가장 큰 값을 이어 씁니다. 한 곳만 보면
+	// 그 기록이 사라졌거나 없는 인스턴스에서 카운트가 리셋되고, 이미 사용한 dedup ID를
 	// 재사용해 재시도 메시지가 조용히 폐기됩니다(작업이 비터미널 상태로 고착)
-	// 가시성 만료로 다시 받은 원본에는 이 값이 없으므로 상태에 기록한 횟수도 확인합니다
+	// 가시성 만료로 다시 받은 원본에는 메시지의 횟수가 없으므로 상태에 기록한 횟수도 확인합니다
 	int inbound_try_count = state.retry_count();
 	if (republish.contains("dlq_try_count"))
 	{

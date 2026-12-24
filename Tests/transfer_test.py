@@ -195,7 +195,7 @@ def main() -> None:
 
             wait_for(lambda: finished(following), "job after a stalled upload")
             assert document(blocked)["status"] == "failed" and document(following)["status"] == "done"
-            assert "cannot upload output [big.bin]" in document(blocked)["failure_reason"]
+            assert "Operation too slow" in document(blocked)["failure_reason"], document(blocked)
             print(
                 f"PASS: a stalled upload was abandoned; the next job finished after {time.monotonic() - started:.1f}s"
             )

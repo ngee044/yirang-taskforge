@@ -176,6 +176,8 @@ def test_stalled_queue_neither_blocks_presigning_nor_waits_without_limit(monkeyp
     async def scenario() -> int:
         stalled = [asyncio.create_task(service.create_job(CreateJobRequest(task_name="wordcount"))) for _ in range(60)]
         try:
+            # 응답을 기다리는 발행이 스레드를 모두 차지한 다음에 접수한다
+            await asyncio.sleep(0.1)
             upload = CreateJobRequest(task_name="wordcount", input_files=[InputFile(filename="a.txt")])
             await asyncio.wait_for(service.create_job(upload), 2)
             done, _ = await asyncio.wait(stalled, timeout=1)
