@@ -8,9 +8,12 @@
 #include <aws/core/Aws.h>
 
 #include <csignal>
+#include <cstdlib>
 #include <format>
 #include <iostream>
+#include <locale>
 #include <memory>
+#include <stdexcept>
 
 #include <pthread.h>
 
@@ -29,6 +32,17 @@ auto main(int32_t argc, char* argv[]) -> int32_t
 	{
 		std::cerr << std::format("cannot block termination signals: {}\n", mask_error);
 		return 1;
+	}
+
+	// CppToolkit은 환경의 로캘로 std::locale을 만들므로 설치되지 않은 로캘이면 예외로 종료됩니다.
+	try
+	{
+		std::locale environment("");
+	}
+	catch (const std::runtime_error&)
+	{
+		std::cerr << "locale of the environment is not installed: using C\n";
+		::setenv("LC_ALL", "C", 1);
 	}
 
 	// 컨테이너의 stdout은 파이프이므로 기본 블록 버퍼링(약 4KB)이 적용된다.
