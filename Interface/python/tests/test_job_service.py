@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 
 import pytest
 
 from app.core.admission import Admission
 from app.core.errors import EnqueueError, IdempotencyConflict, JobNotFoundError
 from app.schemas.jobs import CreateJobRequest, InputFile
+from app.services import job_service
 from app.services.job_service import JobService
 
 
@@ -158,6 +160,32 @@ def test_unconfirmed_send_keeps_dispatch() -> None:
     result = asyncio.run(service.create_job(CreateJobRequest(task_name="wordcount")))
     assert store.job and store.job.job_id == result.job_id and store.job.pending
     assert not store.finished
+
+
+def test_stalled_queue_neither_blocks_presigning_nor_waits_without_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    release = threading.Event()
+
+    class StalledQueue(FakeQueue):
+        def enqueue(self, body: str, message_group_id: str, job_id: str) -> bool:
+            release.wait(10)
+            return super().enqueue(body, message_group_id, job_id)
+
+    monkeypatch.setattr(job_service, "_PUBLISH_TIMEOUT_SEC", 0.2)
+    service, queue, _ = make_service(queue=StalledQueue())
+
+    async def scenario() -> int:
+        stalled = [asyncio.create_task(service.create_job(CreateJobRequest(task_name="wordcount"))) for _ in range(60)]
+        try:
+            upload = CreateJobRequest(task_name="wordcount", input_files=[InputFile(filename="a.txt")])
+            await asyncio.wait_for(service.create_job(upload), 2)
+            done, _ = await asyncio.wait(stalled, timeout=1)
+            return len(done)
+        finally:
+            release.set()
+            await asyncio.gather(*stalled)
+
+    assert asyncio.run(scenario()) == 20
+    assert len(queue.ids) == 40
 
 
 def test_rejection_with_uncertain_status_returns_job_id() -> None:

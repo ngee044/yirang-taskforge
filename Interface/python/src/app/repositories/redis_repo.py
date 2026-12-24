@@ -12,6 +12,7 @@ from app.core.admission import Admission
 # redis-py의 내부 재시도가 겹쳐 설정값의 수 배까지 지연되는 것이 실측되었으므로,
 # 호출 단위 데드라인을 표준 라이브러리로 강제한다 (NFR-REL-02).
 _OPERATION_TIMEOUT_SEC = 2.0
+_MAX_CONNECTIONS = 100
 
 
 _RESERVE = """
@@ -60,27 +61,31 @@ class RedisRepository:
             decode_responses=True,
             socket_connect_timeout=2,
             socket_timeout=2,
+            max_connections=_MAX_CONNECTIONS,
         )
+        # 기본 풀은 연결을 모두 쓰면 기다리지 않고 바로 실패한다. BlockingConnectionPool은 먼저 기다린 호출보다
+        # 새 호출에 연결을 줄 수 있어 과부하에서 기한을 넘기므로, 도착한 순서대로 기다리게 한다.
+        self._slots = asyncio.Semaphore(_MAX_CONNECTIONS)
 
     async def get(self, key: str) -> str | None:
-        async with asyncio.timeout(_OPERATION_TIMEOUT_SEC):
+        async with asyncio.timeout(_OPERATION_TIMEOUT_SEC), self._slots:
             return await self._client.get(key)
 
     async def reserve(self, job: Admission) -> str:
         keys = _keys(job)
-        async with asyncio.timeout(_OPERATION_TIMEOUT_SEC):
+        async with asyncio.timeout(_OPERATION_TIMEOUT_SEC), self._slots:
             return await self._client.eval(
                 _RESERVE, len(keys), *keys, job.status, job.ttl, job.pending, job.due_ms, job.replay
             )
 
     async def finish(self, job: Admission, failure: str) -> bool:
         keys = _keys(job)
-        async with asyncio.timeout(_OPERATION_TIMEOUT_SEC):
+        async with asyncio.timeout(_OPERATION_TIMEOUT_SEC), self._slots:
             applied = await self._client.eval(_FINISH, len(keys), *keys, job.pending, job.status, failure, job.replay)
             return applied == 1
 
     async def ping(self) -> None:
-        async with asyncio.timeout(_OPERATION_TIMEOUT_SEC):
+        async with asyncio.timeout(_OPERATION_TIMEOUT_SEC), self._slots:
             await self._client.ping()
 
     async def close(self) -> None:
