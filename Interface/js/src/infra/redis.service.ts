@@ -15,7 +15,9 @@ export interface Admission {
   replay: string;
 }
 
+// ioredis는 연결을 바꾸면 응답을 받지 못한 접수를 다시 보낸다. 이미 저장된 자신의 접수는 충돌이 아니라 성공으로 답한다
 const RESERVE = `
+if redis.call('GET', KEYS[2]) == ARGV[3] then return '' end
 if KEYS[4] then
     local prior = redis.call('GET', KEYS[4])
     if prior == '' then return redis.error_reply('invalid stored response') end
