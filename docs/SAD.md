@@ -6,9 +6,9 @@
 | 버전 | 3.1.0 |
 | 기준 표준 | ISO/IEC/IEEE 42010:2022 |
 | 작성일 | 2026-11-07 (현행화 판) |
-| 최종 수정일 | 2026-12-24 |
+| 최종 수정일 | 2026-12-25 |
 | 상태 | Active — 사용자 승인 여부를 뜻하지 않음 |
-| 대상 커밋 | `b62223e` |
+| 대상 커밋 | `0847c9d` |
 
 ## 1. 범위와 관점
 
@@ -51,7 +51,7 @@ flowchart LR
 
 세 API는 [계약 A-1](API.md#a-1-post-apiv1jobs)에 따라 본문·필드·선택적 재요청 키를 검사합니다. Python은 본문을 수신하는 동안 UTF-8 디코더의 상태를 유지해 유효한 문자 중간에서 청크가 나뉘어도 허용하고, 잘못된 바이트열은 400으로 거부합니다(`Interface/python/src/app/main.py:38`·`:51`). 파일명은 기본 태스크의 출력 접미사를 포함한 UTF-8 바이트 수로 제한합니다. REST 시간 제한은 정수 값이면 정수로 발행합니다. 입력 검증 위치는 Go `Interface/golang/internal/http/handlers/jobs.go:47`, Python `Interface/python/src/app/schemas/jobs.py:23`·`Interface/python/src/app/api/routes.py:36`, JS `Interface/js/src/jobs/dto/create-job.dto.ts:35`·`Interface/js/src/jobs/jobs.controller.ts:27`입니다.
 
-1. API는 작업 ID와 업로드 URL을 생성하고 Redis에서 `queued`, 계약 B 본문을 담은 발행 대기, 다음 시도 시각과 선택적 재요청 기록을 원자적으로 예약합니다. 같은 `Idempotency-Key`가 이미 있으면 원래 요청과 비교해 응답을 재사용하거나 409를 반환합니다. 구현은 Go `Interface/golang/internal/repository/redisrepo/redisrepo.go:87`, Python `Interface/python/src/app/repositories/redis_repo.py:74`, JS `Interface/js/src/infra/redis.service.ts:97`입니다.
+1. API는 작업 ID와 업로드 URL을 생성하고 Redis에서 `queued`, 계약 B 본문을 담은 발행 대기, 다음 시도 시각과 선택적 재요청 기록을 원자적으로 예약합니다. 같은 `Idempotency-Key`가 이미 있으면 원래 요청과 비교해 응답을 재사용하거나 409를 반환합니다. 구현은 Go `Interface/golang/internal/repository/redisrepo/redisrepo.go:87`, Python `Interface/python/src/app/repositories/redis_repo.py:74`, JS `Interface/js/src/infra/redis.service.ts:99`입니다.
 2. 입력이 없으면 API가 즉시 발행을 시도합니다. SDK가 성공하고 응답에 비어 있지 않은 `MessageId`가 있으면 대기 기록을 제거합니다. 응답이 손상됐거나 200에서 ID가 누락된 경우, 4xx에서 서비스 오류 코드를 확인할 수 없는 경우에는 발행 대기를 유지합니다. 발행 거절이 확정되면 원래 대기와 최초 상태가 모두 유지된 경우에만 `failed`로 전환하고 해당 재요청 키를 해제합니다. 거절을 반영한 경우에만 500 `create_failed`를 반환합니다. 워커의 선완료나 결과 불명 시에는 202와 작업 ID를 반환합니다.
 3. 입력이 있으면 API가 202와 PUT URL을 반환합니다. 워커의 `JobDispatcher`는 Redis 정렬 집합에서 다음 작업 한 건을 선점합니다. `input_keys`(`Main/JobDispatcher.cpp:51`)로 작업 ID와 설정 버킷, 입력·출력 경로를 확인한 후 `inputs_ready`(`:117`)로 각 객체의 존재와 도착 시각을 검사합니다. 누락되거나 S3 조회가 실패한 작업은 다음 확인 시각만 예약하므로 준비된 작업이 먼저 발행될 수 있습니다. 최초 발행 복구는 §3.4를 따릅니다.
 
@@ -83,7 +83,7 @@ API별 구현 차이로 결과가 달라지지 않도록 다음을 맞춥니다.
 
 워커는 객체 조회 실패 시 `fetch_input`(`Main/TaskForgeWorker.cpp:89`)을 객체당 최대 3회 호출합니다. 같은 `GetObject` 응답의 본문을 메모리에 모으지 않고 파일에 바로 쓰며, 파일을 닫은 뒤 스트림 상태와 `Content-Length` 대비 파일 크기를 검사합니다. 0바이트 객체도 허용합니다. 디렉터리 준비·로컬 저장에 실패하면 해당 시도의 태스크를 실행하지 않고 §3.4의 작업 재시도 경로로 넘깁니다.
 
-실행 인자는 `<executable> <inputs_dir> <outputs_dir> [args...]`입니다. `TaskExecutor::execute`(`Main/TaskExecutor.cpp:72`)는 요청값을 `int64_t`로 유지해 양수 timeout에 워커 기본값 상한을 적용합니다. 실행파일이 없을 때는 경로를 로그에만 남기고 조회 응답의 실패 사유에는 태스크 이름만 적습니다(`:86`). REST의 생략·`null`은 계약 B에서 생략하며, 명시한 0·음수는 거부합니다. 직접 SQS 요청은 필드 부재·정수 0·음수에 기본값을 적용하고 `null`은 거부합니다. 자식은 새 POSIX 프로세스 그룹에서 SIGINT/SIGTERM 차단을 해제하고, 시간 초과 시 워커가 그룹에 SIGKILL을 보냅니다(`Main/TaskExecutor.cpp:29`, `:139`). 태스크가 끝난 뒤에도 그룹에 남은 자손을 같은 방법으로 정리합니다(`:162`). `setsid`로 그룹을 벗어난 자손은 정리하지 못합니다. 워커 이미지는 `tini`를 PID 1로 실행해 부모를 잃은 프로세스를 회수합니다(`docker/Dockerfile.worker:79`). stdout은 마지막 2048바이트에서 선두 UTF-8 연속 바이트를 제거합니다. 상태·완료 기록·DLQ 파일은 `JsonText::serialize`로 저장해 UTF-8이 아닌 바이트를 U+FFFD로 바꿉니다.
+실행 인자는 `<executable> <inputs_dir> <outputs_dir> [args...]`입니다. `TaskExecutor::execute`(`Main/TaskExecutor.cpp:72`)는 요청값을 `int64_t`로 유지해 양수 timeout에 워커 기본값 상한을 적용합니다. 실행파일이 없을 때는 경로를 로그에만 남기고 조회 응답의 실패 사유에는 태스크 이름만 적습니다(`:86`). REST의 생략·`null`은 계약 B에서 생략하며, 명시한 0·음수는 거부합니다. 직접 SQS 요청은 필드 부재·정수 0·음수에 기본값을 적용하고 `null`은 거부합니다. 자식은 새 POSIX 프로세스 그룹에서 SIGINT/SIGTERM 차단을 해제하고, 시간 초과 시 워커가 그룹에 SIGKILL을 보냅니다(`Main/TaskExecutor.cpp:29`, `:139`). 태스크가 끝난 뒤에도 그룹에 남은 자손을 같은 방법으로 정리합니다(`:162`). `setsid`로 그룹을 벗어난 자손은 정리하지 못합니다. 워커 이미지는 `tini`를 PID 1로 실행해 부모를 잃은 프로세스를 회수합니다(`docker/Dockerfile.worker:80`). stdout은 마지막 2048바이트에서 선두 UTF-8 연속 바이트를 제거합니다. 상태·완료 기록·DLQ 파일은 `JsonText::serialize`로 저장해 UTF-8이 아닌 바이트를 U+FFFD로 바꿉니다.
 
 자식 환경에 같은 작업의 모든 시도에서 동일한 `TASKFORGE_JOB_ID`를 전달합니다(`Main/TaskExecutor.cpp:120`). 기본 태스크는 숨김 파일과 끝 개행이 있는 이름을 보존하고 같은 작업의 결과를 동일한 키에 씁니다(`Main/tasks/wordcount.sh:14`, `Main/tasks/checksum.sh:21`). 입력이 없으면 두 기본 태스크는 실패합니다. `upload_outputs`(`Main/TaskForgeWorker.cpp:961`)는 출력 디렉터리 바로 아래의 정규 파일을 `store_output`(`:125`)으로 스트리밍해 업로드합니다. 작업 디렉터리 밖의 파일을 가리키는 링크, 하위 디렉터리의 파일처럼 제공할 수 없는 출력이 있으면 [계약 B](API.md#결과-파일)에 따라 작업을 실패로 처리합니다. 결과 GET URL의 기본 유효 시간은 600초입니다(`Main/TaskForgeWorker.cpp:856`, `Main/Configurations.cpp:44`).
 
@@ -97,13 +97,13 @@ API별 구현 차이로 결과가 달라지지 않도록 다음을 맞춥니다.
 
 파일 DLQ는 기동 시 재발행하는 별도 큐가 아닙니다. 다른 워커가 재시도를 끝내면 이 워커의 파일이 남으므로, `monitor_queues`(`Main/TaskForgeWorker.cpp:591`)는 경보 전에 종결됐거나 상태가 만료된 작업의 파일을 정리합니다. 실행 재시도의 백오프는 직렬 소비 루프를 점유합니다. 반면 업로드 대기는 별도 스레드에서 처리하므로 실행 재시도 횟수를 소진하지 않습니다.
 
-**복구 한계**는 Redis·SQS·S3와 태스크의 외부 쓰기를 한 번에 커밋할 수 없다는 점입니다. 완료 기록이 저장되기 전 장애, 임대 만료·유실, 완료 기록과 종결 상태가 모두 사라진 뒤에는 재실행 가능성이 있습니다. 외부 효과는 태스크도 작업 ID로 중복을 막아야 합니다. 상태 만료 뒤 복구에는 재수신할 메시지와 유효한 화이트리스트 등록, 보존된 완료 기록·출력 객체가 필요합니다. 처리 도중 워커 프로세스가 비정상 종료하면 재시도 횟수가 기록되지 않습니다. SQS 큐에 redrive 정책을 설정하지 않았으므로 매번 워커를 종료시키는 메시지는 제한 없이 재수신됩니다.
+**복구 한계**는 Redis·SQS·S3와 태스크의 외부 쓰기를 한 번에 커밋할 수 없다는 점입니다. 완료 기록이 저장되기 전 장애, 임대 만료·유실, 완료 기록과 종결 상태가 모두 사라진 뒤에는 재실행 가능성이 있습니다. 외부 효과는 태스크도 작업 ID로 중복을 막아야 합니다. 상태 만료 뒤 복구에는 재수신할 메시지와 유효한 화이트리스트 등록, 보존된 완료 기록·출력 객체가 필요합니다. 처리 도중 워커 프로세스가 비정상 종료하면 재시도 횟수가 기록되지 않습니다. 가시성 시간보다 오래 걸려 실패하는 작업은 재시도 도중 상태 문서가 유실되거나, 상태의 횟수를 읽지 않는 이전 버전 워커와 함께 실행하면 상한보다 많이 실행될 수 있습니다. SQS 큐에 redrive 정책을 설정하지 않았으므로 매번 워커를 종료시키는 메시지는 제한 없이 재수신됩니다.
 
 ### 3.5 동시성·종료
 
 SQS 소비자는 수신 배치를 순서대로 동기 처리합니다. 기본 롱폴은 5초, 가시성은 60초, 배치는 1건입니다(`Main/Configurations.cpp:38`). CppToolkit이 핸들러에 수신 정보를 전달하지 않아 가시성을 연장할 수 없으므로 큰 배치나 장기 작업에서는 재수신이 가능합니다. 실행 임대 TTL은 `default_timeout_sec + 60`초입니다. 입력·출력 처리 시 갱신 시점을 확인하고 실행 직전에 강제 갱신합니다. 종료나 예외로 처리를 중단하면 자신이 소유한 토큰만 해제하며, 해제가 불가능하면 만료 후 다시 선점할 수 있습니다. 갱신 중 통신 오류가 나도 토큰을 유지해 같은 방식으로 해제하므로 재수신이 임대 만료까지 기다리지 않습니다(`Main/JobState.cpp:49`·`:54`·`:166`).
 
-처리가 가시성 시간보다 오래 걸린 원본은 삭제하지 않고 재수신을 기다립니다(`Main/TaskForgeWorker.cpp:532`). 재수신하면 종결된 작업은 확인만 하고 삭제하며, 재시도를 예약한 작업은 다음 시도로 이어서 처리합니다. 만료된 수신으로 삭제를 요청하면 SQS는 오류를 반환하지만([AWS 안내](https://repost.aws/knowledge-center/sqs-receipt-handle-error)), Compose의 LocalStack 3은 받아들인 뒤 FIFO 그룹을 다시 열지 않아 뒤 작업이 모두 멈추기 때문입니다. 이 시간은 메시지마다 처리를 시작할 때부터 잽니다. 따라서 `sqs_max_number_of_messages`를 2 이상으로 늘리면 배치의 뒤쪽 메시지가 만료된 것을 알아내지 못할 수 있습니다.
+처리가 가시성 시간보다 오래 걸린 원본은 삭제하지 않고 재수신을 기다립니다(`Main/TaskForgeWorker.cpp:532`). 재수신하면 종결된 작업은 확인만 하고 삭제하며, 재시도를 예약한 작업은 다음 시도로 이어서 처리합니다. 만료된 수신으로 삭제를 요청하면 SQS는 오류를 반환하지만([AWS 안내](https://repost.aws/knowledge-center/sqs-receipt-handle-error)), Compose의 LocalStack 3은 받아들이기 때문입니다. 이때 같은 FIFO 그룹에 대기 중인 메시지가 없으면 그룹이 다시 열리지 않아, 그 뒤에 접수한 작업이 모두 멈춥니다. 이 시간은 메시지마다 처리를 시작할 때부터 잽니다. 따라서 `sqs_max_number_of_messages`를 2 이상으로 늘리면 배치의 뒤쪽 메시지가 만료된 것을 알아내지 못할 수 있습니다.
 
 `create_thread_pool`(`Main/TaskForgeWorker.cpp:347`)은 `LongTerm` 워커 두 개를 생성합니다. `start_background_jobs`(`:562`)가 `dispatch_pending`과 `monitor_queues`를 각각 등록합니다. 발행 대상이 없으면 250ms, Redis 오류가 나면 1초 대기합니다. `monitor_queues`는 5초마다 DLQ 파일 수를, 30초마다 요청 큐에 접근할 수 있는지를 확인합니다. CppToolkit 소비자는 수신 오류를 기록하지 않으므로 수신 쪽에서 큐 삭제나 연결 오류를 알리는 로그는 이 확인뿐입니다. 수신 권한만 없는 경우는 알아내지 못합니다.
 
@@ -113,7 +113,7 @@ SQS 소비자는 수신 배치를 순서대로 동기 처리합니다. 기본 �
 
 입력 파일의 크기는 제한하지 않습니다. 소비가 직렬이므로 큰 파일을 전송하는 동안 뒤 작업이 기다리고, 입력과 출력은 처리가 끝날 때까지 로컬 디스크를 차지합니다.
 
-API는 진행 중인 HTTP 요청을 정리한 뒤 인프라 연결을 해제합니다. 본문 전송이 멈춘 연결은 스스로 끝나지 않으므로 세 API 모두 5초까지만 기다립니다. Python과 JS는 그때 남은 연결을 닫고 스스로 종료합니다(`Interface/python/Dockerfile:20`, `Interface/js/src/main.ts:34`). Go는 연결이 남아 있으면 오류를 기록하고 종료 코드 1로 끝납니다(`Interface/golang/cmd/api/main.go:96`). 이와 별도로 Go는 평상시에도 요청 본문을 20초 안에 받지 못하면 400으로 응답하고 연결을 끊습니다(`Interface/golang/cmd/api/main.go:73`). NestJS Redis는 `onApplicationShutdown`(`Interface/js/src/infra/redis.service.ts:134`)에서 닫습니다.
+API는 진행 중인 HTTP 요청을 정리한 뒤 인프라 연결을 해제합니다. 본문 전송이 멈춘 연결은 스스로 끝나지 않으므로 세 API 모두 5초까지만 기다립니다. Python과 JS는 그때 남은 연결을 닫고 스스로 종료합니다(`Interface/python/Dockerfile:20`, `Interface/js/src/main.ts:34`). Go는 연결이 남아 있으면 오류를 기록하고 종료 코드 1로 끝납니다(`Interface/golang/cmd/api/main.go:96`). 이와 별도로 Go는 평상시에도 요청 본문을 20초 안에 받지 못하면 400으로 응답하고 연결을 끊습니다(`Interface/golang/cmd/api/main.go:73`). NestJS Redis는 `onApplicationShutdown`(`Interface/js/src/infra/redis.service.ts:136`)에서 닫습니다.
 
 ## 4. 배포·운영
 
@@ -127,13 +127,13 @@ API는 진행 중인 HTTP 요청을 정리한 뒤 인프라 연결을 해제합�
 | `redis_command_timeout_ms` | 2,000ms | 소켓 I/O와 연결 풀 획득 대기 각각에 적용합니다. 풀 크기는 2입니다. |
 | `redis_startup_timeout_ms` | 15,000ms | 연결 후 점검·카탈로그 쓰기와 백오프를 포함한 기동 재시도 예산입니다. 최대 5회까지 시도합니다. |
 | AWS 클라이언트 | 연결 1초, 요청 5초 | S3 조회·삭제·완료 기록과 SQS 발행에 적용합니다. SQS 소비자의 요청 시간은 롱폴 설정에 5초를 더합니다. |
-| AWS 파일 전송 | 연결 1초, 정체 5초 | 입력 다운로드와 결과 업로드의 전체 시간은 제한하지 않습니다. 최근 몇 초의 평균 속도가 5초 동안 0에 가까우면 중단합니다. 따라서 전송 도중 멈춘 다운로드는 약 11초 뒤에 중단합니다. 업로드는 커널 송신 버퍼가 찰 때까지 전송 중으로 계산되어 약 30초가 걸립니다. 전송 중에도 종료 요청과 임대를 확인합니다. |
+| AWS 파일 전송 | 연결 1초, 정체 5초 | 입력 다운로드와 결과 업로드의 전체 시간은 제한하지 않습니다. 최근 몇 초의 평균 속도가 5초 동안 0에 가까우면 중단합니다. 따라서 전송 도중 멈춘 다운로드는 약 11초 뒤에 중단합니다. 업로드는 커널 송신 버퍼가 찰 때까지 전송 중으로 계산되어 약 30초가 걸립니다. 반대로 초당 300KiB 이하의 느린 회선에서는 송신 버퍼가 비워지는 동안 속도가 0으로 계산되어, 진행 중인 업로드도 중단될 수 있습니다. 전송 중에도 종료 요청과 임대를 확인합니다. |
 
 정수 설정의 형식이 잘못됐거나 범위를 벗어나면 경고를 기록하고 기본값을 사용합니다(`Main/Configurations.cpp:209`·`:344`). 아래 Redis 시간 제한 세 개는 예외로, 기동을 거부합니다. `redis_db_index`와 로그 수준은 형식만 확인하므로, Redis에 없는 DB 번호를 지정하면 Redis가 연결을 거절해 기동에 실패합니다. 가시성 시간은 43,200초, 결과 URL의 유효 시간은 604,800초가 상한입니다.
 
 Redis 시간 제한은 모두 양의 `int` 범위 정수입니다. 한 번의 시도 예산은 연결 시간에 명령 시간 2회분을 더합니다. DB가 0이 아니면 `SELECT` 1회분을 더합니다. 기동 예산이 한 번의 시도보다 짧으면 기동을 거부합니다. 재시도 시점에 한 번의 예산이 남지 않으면 중단합니다(`Main/Configurations.cpp:93`·`:225`, `Main/TaskForgeWorker.cpp:358`). 소켓 제한은 DNS 조회와 바이트가 계속 도착하는 전송을 포함한 절대 시간 상한을 보장하지 않습니다.
 
-API의 Redis 명령은 2초로 제한합니다. JS는 2초 동안 응답이 없는 연결을 버리고 다시 연결합니다. 끊긴 연결에서 응답을 받지 못한 명령은 다시 연결한 뒤 보내지만, 기한이 지난 명령은 보내지 않습니다. 연결이 끊긴 동안 도착한 접수는 연결을 확인한 뒤에 보냅니다(`Interface/js/src/infra/redis.service.ts:80`·`:52`·`:100`). 따라서 500으로 답할 때까지 보내지 못한 접수는 복구 후 실행되지 않습니다. Redis가 명령을 받은 뒤 응답만 늦은 경우에는 등록될 수 있으므로, 500을 받은 클라이언트는 같은 `Idempotency-Key`로 다시 요청해 확인합니다. Python은 Redis 연결 100개를 모두 사용하면 도착한 순서대로 2초까지 기다리고, SQS 발행에는 다른 작업과 분리된 스레드 40개를 사용합니다(`Interface/python/src/app/repositories/redis_repo.py:68`, `Interface/python/src/app/services/job_service.py:20`). 발행 스레드를 5초 안에 얻지 못하면 결과 불명으로 처리해 워커가 이어서 발행합니다.
+API의 Redis 명령은 2초로 제한합니다. JS는 2초 동안 응답이 없는 연결을 버리고 다시 연결합니다. 끊긴 연결에서 응답을 받지 못한 명령은 다시 연결한 뒤 보내지만, 기한이 지난 명령은 보내지 않습니다. Redis가 같은 접수를 이미 저장했다면 JS는 다시 보낸 접수를 충돌이 아니라 성공으로 처리합니다(`Interface/js/src/infra/redis.service.ts:82`·`:54`·`:20`). 연결이 끊긴 동안 도착한 접수는 연결을 확인한 뒤에 보냅니다(`:102`). 따라서 500으로 답할 때까지 보내지 못한 접수는 복구 후 실행되지 않습니다. Redis가 명령을 받은 뒤 응답만 늦은 경우에는 등록될 수 있으므로, 500을 받은 클라이언트는 같은 `Idempotency-Key`로 다시 요청해 확인합니다. Go와 Python은 라이브러리가 다시 보낸 접수를 충돌로 판정해 500으로 답할 수 있습니다([후속 검토](task_list.md#그-밖의-검토-항목)). Python은 Redis 연결 100개를 모두 사용하면 도착한 순서대로 2초까지 기다리고, SQS 발행에는 다른 작업과 분리된 스레드 40개를 사용합니다(`Interface/python/src/app/repositories/redis_repo.py:68`, `Interface/python/src/app/services/job_service.py:20`). 발행 스레드를 5초 안에 얻지 못하면 결과 불명으로 처리해 워커가 이어서 발행합니다.
 
 `make_client_config`(`Main/TaskForgeWorker.cpp:443`)는 중복 송신과 중첩 재시도를 줄이기 위해 SDK 내부 재시도를 0으로 설정합니다. `connect_aws_service`(`:463`)가 클라이언트를 한 번 생성하며 실제 서비스 가용성은 요청 시점에 확인합니다. SQS 첫 수신 오류부터 CppToolkit이 지수 백오프와 ±10% 지터를 사용합니다(`.CppToolkit/AWSService/AWSSQSConsumer.cpp:103`·`:114`). S3 입력 조회와 발행 재시도는 각각 §3.3·§3.4를 따릅니다.
 
@@ -141,7 +141,7 @@ API의 Redis 명령은 2초로 제한합니다. JS는 2초 동안 응답이 없�
 
 ### 배포와 롤백
 
-Compose는 LocalStack·Redis·워커·세 API를 각각 실행합니다. 모든 서비스는 비정상 종료하거나 Docker가 다시 시작되면 자동으로 재시작합니다. Python API 컨테이너는 파일 제한을 65,536개로 지정합니다(`docker/docker-compose.yml:114`). Docker 29부터 컨테이너의 기본 제한이 1,024개로 낮아졌고([릴리스 노트](https://docs.docker.com/engine/release-notes/29/)) Python은 이 값을 스스로 올리지 않아, 유휴 연결이 쌓이면 새 요청을 받지 못하기 때문입니다. 워커의 빌드와 실행 이미지는 Ubuntu 24.04입니다(`docker/Dockerfile.worker:4`·`:53`). 워커 이미지의 파일은 root가 소유합니다. 실행 사용자는 `/app/logs`와 `/app/dlq`를 소유하고, `/app`에는 파일을 추가할 수만 있습니다(`docker/Dockerfile.worker:74`). 태스크도 같은 사용자로 실행되므로 워커와 허용된 실행파일을 바꾸거나 지우지 못하고, 커널의 `fs.protected_hardlinks`가 켜져 있으면 이미지의 파일을 하드 링크로 결과에 넣지도 못합니다. 하드 링크는 일반 파일과 구분되지 않으므로, 컨테이너 밖에서 워커를 실행할 때도 설정 파일을 실행 사용자가 소유하지 않게 합니다. Redis는 전용 볼륨과 AOF `everysec`를 사용하고 호스트의 루프백에만 포트를 게시합니다(`docker/docker-compose.yml:24`). 동기화 전 장애나 데이터 볼륨 삭제 시 대기·재요청·임대 기록 유실이 가능합니다. 워커가 중단된 동안 대기 항목이 쌓이므로 발행 지연과 정리 실패를 확인합니다.
+Compose는 LocalStack·Redis·워커·세 API를 각각 실행합니다. 모든 서비스는 비정상 종료하거나 Docker가 다시 시작되면 자동으로 재시작합니다. Python API 컨테이너는 파일 제한을 65,536개로 지정합니다(`docker/docker-compose.yml:114`). Docker 29부터 컨테이너의 기본 제한이 1,024개로 낮아졌고([릴리스 노트](https://docs.docker.com/engine/release-notes/29/)) Python은 이 값을 스스로 올리지 않아, 유휴 연결이 쌓이면 새 요청을 받지 못하기 때문입니다. 워커의 빌드와 실행 이미지는 Ubuntu 24.04입니다(`docker/Dockerfile.worker:4`·`:53`). 워커 이미지의 파일은 root가 소유합니다. 실행 사용자는 `/app/logs`와 `/app/dlq`를 소유하고, `/app`에는 파일을 추가할 수만 있습니다(`docker/Dockerfile.worker:74`). `/app/tasks`에는 파일을 만들 수 없습니다. 이미지에는 저장소 파일의 권한이 그대로 옮겨지므로, 빌드할 때 태스크와 예제 설정의 읽기·실행 권한은 열고 쓰기 권한은 없앱니다(`:75`). 태스크도 같은 사용자로 실행되므로 워커와 허용된 실행파일을 바꾸거나 지우지 못하고, 커널의 `fs.protected_hardlinks`가 켜져 있으면 이미지의 파일을 하드 링크로 결과에 넣지도 못합니다. 하드 링크는 일반 파일과 구분되지 않으므로, 컨테이너 밖에서 워커를 실행할 때도 설정 파일을 실행 사용자가 소유하지 않게 합니다. Redis는 전용 볼륨과 AOF `everysec`를 사용하고 호스트의 루프백에만 포트를 게시합니다(`docker/docker-compose.yml:24`). 동기화 전 장애나 데이터 볼륨 삭제 시 대기·재요청·임대 기록 유실이 가능합니다. 워커가 중단된 동안 대기 항목이 쌓이므로 발행 지연과 정리 실패를 확인합니다.
 
 1. **사전 준비** — 기존 대기 작업이 새 입력 한도와 예약 경로를 만족하는지 확인하고 호환되지 않는 메시지는 기존 버전에서 먼저 처리합니다. 모든 인스턴스의 Redis DB, SQS FIFO 큐·그룹, S3 버킷, 시계를 일치시킵니다. 실제 AWS에서는 로컬용 `aws_endpoint`와 예제 자격 증명을 제거하고 적절한 권한을 적용합니다.
 2. **전환** — 새 워커를 먼저 배포하고 기존 워커를 교체한 뒤 세 API를 배포합니다. 기존 생산자 메시지는 계약 B 범위에서 계속 소비합니다. 기존 클라이언트의 202 → PUT → 조회 순서는 유지합니다. 키 기반 재요청은 새 API가 처리한 예약에만 적용됩니다.
@@ -192,4 +192,4 @@ Go는 `slog` JSON 핸들러, Python은 `logging`, JS는 NestJS `Logger`, 워커�
 | 2.1.0 | 2026-11-07 | Redis ACK·POSIX 종료·상주 잡·API drain 설계와 현재 근거 반영 |
 | 2.2.0 | 2026-12-23 | 상태·카탈로그 조회와 운영 제약, 입력 검증·예약 키·종결 상태 보존과 파일 처리·DLQ 실패 경로, ADR-14 반영 |
 | 3.0.0 | 2026-12-23 | ADR-15–19의 대안과 결정, 발행 확인과 대기·실행 임대·완료 복구, 시간 예산과 전환 절차 명시 |
-| 3.1.0 | 2026-12-24 | ADR-20·21과 파일 스트리밍·정체 제한, 제공할 수 없는 출력과 완료 기록의 종결, 발행 기록 분리, API의 연결·종료 제한, 컨테이너 파일 제한 반영 |
+| 3.1.0 | 2026-12-25 | ADR-20·21과 파일 스트리밍·정체 제한, 제공할 수 없는 출력과 완료 기록의 종결, 발행 기록 분리, API의 연결·종료 제한, 컨테이너 파일 제한 반영 |

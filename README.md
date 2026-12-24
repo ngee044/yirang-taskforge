@@ -101,7 +101,7 @@ Redis 조회·저장이나 S3 완료 기록에 실패하면 원본 메시지를 
 
 ## 빠른 시작 (Docker)
 
-전제: Docker Desktop (또는 docker + compose v2)
+전제: Docker Desktop (또는 docker + compose v2). Linux에서 `umask 077`로 복제했다면, 워커(uid 1001)가 설정을 읽을 수 있도록 저장소 루트에서 `chmod -R a+rX docker/config`를 먼저 실행합니다.
 
 ```bash
 git clone --recursive https://github.com/ngee044/yirang-taskforge.git
@@ -218,7 +218,7 @@ Go/Python/JS 명령은 해당 `Interface/` 서비스 디렉터리에서, 나머�
 
 ## 새 태스크 추가하기
 
-1. `Main/tasks/`에 실행 파일을 추가하고 실행 권한을 부여합니다(예시 `chmod +x Main/tasks/example.sh`). 태스크는 `<executable> <inputs_dir> <outputs_dir> [args...]` 순서로 호출되며 결과를 `outputs_dir` 바로 아래에 쓰고 성공 시 0으로 종료해야 합니다. 하위 디렉터리에 쓴 파일, 작업 디렉터리 밖의 파일을 가리키거나 대상이 없는 링크, UTF-8이 아닌 파일명은 제공할 수 없어 작업이 실패합니다. 태스크가 끝나면 같은 프로세스 그룹에 남은 하위 프로세스도 종료됩니다. `setsid`로 그룹을 벗어난 프로세스는 정리하지 않습니다.
+1. `Main/tasks/`에 실행 파일을 추가하고 실행 권한을 부여합니다(예시 `chmod +x Main/tasks/example.sh`). 태스크는 `<executable> <inputs_dir> <outputs_dir> [args...]` 순서로 호출되며 결과를 `outputs_dir` 바로 아래에 쓰고 성공 시 0으로 종료해야 합니다. 하위 디렉터리에 쓴 파일, 작업 디렉터리 밖의 파일을 가리키거나 대상이 없는 링크, UTF-8이 아닌 파일명은 제공할 수 없어 작업이 실패합니다. 워커 이미지에서는 태스크가 `/app/tasks`에 파일을 만들거나 바꿀 수 없으므로, 이력이나 캐시는 `/tmp`나 실행 사용자(uid 1001)가 쓸 수 있는 볼륨에 둡니다. 태스크가 끝나면 같은 프로세스 그룹에 남은 하위 프로세스도 종료됩니다. `setsid`로 그룹을 벗어난 프로세스는 정리하지 않습니다.
 2. 실행 환경에 맞는 설정의 `task_whitelist`에 `name`과 워커 실행 파일 기준의 상대 경로 `executable`(예시 `tasks/example.sh`)을 등록합니다.
    - **로컬**에서는 `Main/task_forge_worker_configurations.json`을 수정합니다. 프로젝트 루트에서 `./build.sh`를 다시 실행해 설정과 태스크를 `build/out/`에 복사한 뒤 `./build/out/TaskForgeWorker`를 재기동합니다.
    - **Compose**에서는 `docker/config/task_forge_worker_configurations.json`을 수정합니다. 기존 스택이 실행 중이면 `docker/`에서 `docker compose up -d --build --no-deps --force-recreate worker`를 실행합니다. 새 이미지의 `/app/tasks/`에 태스크가 포함되고 워커만 교체됩니다.
