@@ -1,5 +1,6 @@
 #include "TaskDLQ.h"
 
+#include "JsonText.h"
 #include "Logger.h"
 
 #include <boost/json.hpp>
@@ -66,7 +67,7 @@ auto TaskDLQ::record_failure(const std::string& job_id, const std::string& reque
 	entry["request_message"] = request_message;
 
 	std::ofstream output(path, std::ios::out | std::ios::trunc);
-	output << boost::json::serialize(entry);
+	output << JsonText::serialize(entry);
 	output.close();
 	if (!output)
 	{
@@ -84,24 +85,18 @@ auto TaskDLQ::remove(const std::string& job_id) -> void
 
 auto TaskDLQ::can_retry(int try_count) const -> bool { return try_count <= max_retry_count_; }
 
-auto TaskDLQ::pending_count(void) const -> size_t
+auto TaskDLQ::pending_jobs(void) const -> std::vector<std::string>
 {
+	std::vector<std::string> jobs;
 	std::error_code error_code;
-	if (!std::filesystem::exists(dlq_path_, error_code))
+	for (std::filesystem::directory_iterator entry(dlq_path_, error_code), end; !error_code && entry != end; entry.increment(error_code))
 	{
-		return 0;
-	}
-
-	size_t count = 0;
-	for (const auto& entry : std::filesystem::directory_iterator(dlq_path_, error_code))
-	{
-		if (entry.is_regular_file() && entry.path().extension() == ".json")
+		if (entry->path().extension() == ".json")
 		{
-			count += 1;
+			jobs.push_back(entry->path().stem().string());
 		}
 	}
-
-	return count;
+	return jobs;
 }
 
 auto TaskDLQ::entry_path(const std::string& job_id) const -> std::filesystem::path { return dlq_path_ / std::format("{}.json", job_id); }

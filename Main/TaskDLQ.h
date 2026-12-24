@@ -3,6 +3,7 @@
 #include <expected>
 #include <filesystem>
 #include <string>
+#include <vector>
 
 class TaskDLQ
 {
@@ -17,7 +18,7 @@ public:
 		-> std::expected<int, std::string>;
 	auto remove(const std::string& job_id) -> void;
 	auto can_retry(int try_count) const -> bool;
-	auto pending_count(void) const -> size_t;
+	auto pending_jobs(void) const -> std::vector<std::string>;
 
 private:
 	auto entry_path(const std::string& job_id) const -> std::filesystem::path;

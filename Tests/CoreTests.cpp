@@ -184,8 +184,11 @@ namespace
 		require(inherited && inherited.value() == 4 && !dlq.can_retry(inherited.value()), "inbound retry count lost");
 		auto cached = dlq.record_failure("job", "{}", "failure", 0);
 		require(cached && cached.value() == 5, "local retry count lost");
+		dlq.record_failure("job", "{}", "binary \xFF output", 0);
+		auto binary = dlq.record_failure("job", "{}", "failure", 0);
+		require(binary && binary.value() == 7, "retry count lost after a reason that is not UTF-8");
 		dlq.remove("job");
-		require(dlq.pending_count() == 0, "terminal entry was not removed");
+		require(dlq.pending_jobs().empty(), "terminal entry was not removed");
 		std::ofstream(directory.path() / "job.json") << "invalid json";
 		auto repaired = dlq.record_failure("job", "{}", "failure", 2);
 		require(repaired && repaired.value() == 3, "corrupt cache lost inbound count");
@@ -226,6 +229,8 @@ namespace
 								 "long) sleep 4 ;;\n"
 								 "signal) kill -TERM $$; echo signal-was-blocked ;;\n"
 								 "leave) (sleep 1; echo survived > \"$2/left.txt\") & ;;\n"
+								 "link) echo visible; ln -sf \"$1/payload.txt\" \"$2/../swapped\" ;;\n"
+								 "pipe) echo visible; rm \"$2/../swapped\"; mkfifo \"$2/../swapped\" ;;\n"
 								 "timeout) echo progress; (sleep 2; echo survived > \"$2/descendant.txt\") & wait ;;\n"
 								 "esac\n";
 		std::filesystem::permissions(script, std::filesystem::perms::owner_all);
@@ -264,6 +269,13 @@ namespace
 
 		auto left = executor.execute(definition, { "leave" }, inputs, outputs, directory.path() / "stdout", 0, "task-id");
 		require(left && left.value().exit_code == 0, "task with a background process failed");
+
+		for (const auto* replacement : { "link", "pipe" })
+		{
+			auto swapped = executor.execute(definition, { replacement }, inputs, outputs, directory.path() / "swapped", 0, "task-id");
+			require(swapped && swapped.value().stdout_tail == "visible\n", "stdout was read from a file that the task had swapped in");
+			std::filesystem::remove(directory.path() / "swapped");
+		}
 
 		TaskExecutor short_timeout({ definition }, directory.path().string(), 1);
 		auto started = std::chrono::steady_clock::now();

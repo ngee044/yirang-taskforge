@@ -71,7 +71,9 @@ COPY --from=builder /workspace/build/out/TaskForgeWorker /app/TaskForgeWorker
 COPY --from=builder /workspace/build/out/tasks /app/tasks
 COPY --from=builder /workspace/build/out/task_forge_worker_configurations.json /app/task_forge_worker_configurations.json
 
-RUN mkdir -p /app/logs /app/dlq && chown -R taskforge:taskforge /app
+# 태스크도 이 사용자로 실행되므로, 워커와 허용된 실행파일은 바꿀 수 없게 둡니다.
+# 파일 로그는 /app 바로 아래에도 생기므로 추가는 허용하고, 스티키 비트로 기존 파일의 교체를 막습니다.
+RUN mkdir -p /app/logs /app/dlq && chown taskforge:taskforge /app/logs /app/dlq && chmod 1777 /app
 
 USER taskforge
 

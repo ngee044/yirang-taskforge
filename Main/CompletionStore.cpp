@@ -1,4 +1,5 @@
 #include "CompletionStore.h"
+#include "JsonText.h"
 #include "StorageKeys.h"
 
 #include <aws/core/utils/memory/stl/AWSStringStream.h>
@@ -15,7 +16,7 @@ namespace
 
 CompletionStore::CompletionStore(const Aws::S3::S3Client& client, std::string bucket) : client_(client), bucket_(std::move(bucket)) {}
 
-auto CompletionStore::find(const std::string& job_id, const boost::json::object& message) const -> std::expected<std::optional<boost::json::object>, std::string>
+auto CompletionStore::find(const std::string& job_id) const -> std::expected<std::optional<std::string>, std::string>
 {
 	Aws::S3::Model::GetObjectRequest request;
 	request.SetBucket(bucket_.c_str());
@@ -38,25 +39,44 @@ auto CompletionStore::find(const std::string& job_id, const boost::json::object&
 		{
 			return std::unexpected(std::format("incomplete receipt [{}]", job_id));
 		}
-		auto receipt = boost::json::parse(raw).as_object();
+		return raw;
+	}
+	catch (const std::exception& error)
+	{
+		return std::unexpected(std::format("cannot read receipt [{}]: {}", job_id, error.what()));
+	}
+}
+
+auto CompletionStore::parse(const std::string& raw, const boost::json::object& message) -> std::expected<boost::json::object, std::string>
+{
+	const auto corrupted = std::unexpected(std::string("completion receipt is corrupted"));
+	try
+	{
+		boost::system::error_code parse_error;
+		auto parsed = JsonText::parse(raw, parse_error);
+		if (parse_error)
+		{
+			return corrupted;
+		}
+		auto& receipt = parsed.as_object();
 		if (receipt.at("job_id") != message.at("job_id") || receipt.at("task_name") != message.at("task").as_object().at("name")
 			|| receipt.at("output_prefix") != message.at("output_prefix") || !receipt.at("stdout_tail").is_string())
 		{
-			return std::unexpected(std::format("receipt identity mismatch [{}]", job_id));
+			return std::unexpected("completion receipt belongs to another request");
 		}
 		for (const auto& file : receipt.at("outputs").as_array())
 		{
 			const auto& name = file.as_string();
 			if (name.empty() || name == "." || name == ".." || name.find('/') != boost::json::string::npos || name.find('\0') != boost::json::string::npos)
 			{
-				return std::unexpected(std::format("invalid receipt output [{}]", job_id));
+				return corrupted;
 			}
 		}
-		return receipt;
+		return std::move(receipt);
 	}
-	catch (const std::exception& error)
+	catch (const std::exception&)
 	{
-		return std::unexpected(std::format("cannot read receipt [{}]: {}", job_id, error.what()));
+		return corrupted;
 	}
 }
 
@@ -71,7 +91,7 @@ auto CompletionStore::record(const boost::json::object& receipt) const -> std::e
 		request.SetContentType("application/json");
 		request.SetIfNoneMatch("*");
 		auto stream = Aws::MakeShared<Aws::StringStream>("TaskForgeReceipt");
-		*stream << boost::json::serialize(receipt);
+		*stream << JsonText::serialize(receipt);
 		request.SetBody(stream);
 		auto outcome = client_.PutObject(request);
 		if (!outcome.IsSuccess())

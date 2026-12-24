@@ -9,12 +9,12 @@
 #include <boost/process/v2/stdio.hpp>
 #include <boost/system/system_error.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <cerrno>
 #include <csignal>
 #include <cstdio>
 #include <format>
-#include <fstream>
 #include <system_error>
 
 #include <sys/wait.h>
@@ -24,7 +24,7 @@ using namespace Utilities;
 
 namespace
 {
-	constexpr size_t stdout_tail_bytes = 2048;
+	constexpr long stdout_tail_bytes = 2048;
 
 	struct TaskProcessGroup
 	{
@@ -89,7 +89,7 @@ auto TaskExecutor::execute(const TaskDefinition& task,
 
 	auto effective_timeout = timeout_sec > 0 && timeout_sec < default_timeout_sec_ ? timeout_sec : default_timeout_sec_;
 
-	std::FILE* stdout_file = std::fopen(stdout_path.string().c_str(), "w");
+	std::FILE* stdout_file = std::fopen(stdout_path.string().c_str(), "w+");
 	if (stdout_file == nullptr)
 	{
 		return std::unexpected("cannot open stdout capture file");
@@ -179,9 +179,9 @@ auto TaskExecutor::execute(const TaskDefinition& task,
 		return std::unexpected(std::format("cannot execute task [{}]: {}", task.name, exception.what()));
 	}
 
+	// 태스크가 경로를 링크나 FIFO로 바꿔도 다른 파일을 공개하거나 멈추지 않도록 열어 둔 파일에서 읽습니다.
+	result.stdout_tail = read_stdout_tail(stdout_file);
 	std::fclose(stdout_file);
-
-	result.stdout_tail = read_stdout_tail(stdout_path);
 
 	if (result.timed_out)
 	{
@@ -202,22 +202,23 @@ auto TaskExecutor::resolve_executable(const std::string& executable) const -> st
 	return std::filesystem::path(root_path_) / path;
 }
 
-auto TaskExecutor::read_stdout_tail(const std::filesystem::path& stdout_path) const -> std::string
+auto TaskExecutor::read_stdout_tail(std::FILE* stdout_file) const -> std::string
 {
-	std::ifstream input(stdout_path, std::ios::in | std::ios::binary);
-	if (!input.is_open())
+	std::string tail;
+	if (std::fseek(stdout_file, 0, SEEK_END) != 0)
 	{
-		return "";
+		return tail;
 	}
 
-	input.seekg(0, std::ios::end);
-	auto file_size = (size_t)input.tellg();
+	const auto file_size = std::ftell(stdout_file);
+	const auto read_size = std::min(file_size, stdout_tail_bytes);
+	if (read_size <= 0 || std::fseek(stdout_file, file_size - read_size, SEEK_SET) != 0)
+	{
+		return tail;
+	}
 
-	size_t read_size = (file_size > stdout_tail_bytes) ? stdout_tail_bytes : file_size;
-	input.seekg((std::streamoff)(file_size - read_size), std::ios::beg);
-
-	std::string tail(read_size, '\0');
-	input.read(tail.data(), (std::streamsize)read_size);
+	tail.resize((size_t)read_size);
+	tail.resize(std::fread(tail.data(), 1, tail.size(), stdout_file));
 
 	// 바이트 단위 절단은 멀티바이트 문자를 쪼개 invalid UTF-8을 만든다. 그 값이 상태 문서에
 	// 실리면 JSON을 UTF-8로 디코딩하는 클라이언트(Python 인터페이스)가 조회 시 실패한다.

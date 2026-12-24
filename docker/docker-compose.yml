@@ -47,7 +47,7 @@ services:
       - AWS_SECRET_ACCESS_KEY=test
       - AWS_DEFAULT_REGION=us-east-1
     restart: unless-stopped
-    # 종료 후 새 출력 업로드를 시작하는 시간은 35초까지입니다.
+    # 종료 요청 후 출력 업로드는 35초까지만 계속합니다.
     # 진행 중인 I/O와 SQS 소비자 오류 백오프·스레드 종료 시간도 확보합니다.
     stop_grace_period: 90s
     volumes:
