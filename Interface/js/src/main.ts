@@ -1,10 +1,11 @@
 import 'reflect-metadata';
 
-import { Logger, ValidationPipe } from '@nestjs/common';
+import { Logger } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
 import { NestExpressApplication } from '@nestjs/platform-express';
 
 import { AppModule } from './app.module';
+import { BodyValidationPipe } from './common/body-validation.pipe';
 import { DomainExceptionFilter } from './common/domain-exception.filter';
 import { loadConfiguration, validateRequired } from './config/configuration';
 
@@ -19,7 +20,7 @@ async function bootstrap(): Promise<void> {
   app.useBodyParser('json', { limit: 65536 });
 
   app.useGlobalPipes(
-    new ValidationPipe({
+    new BodyValidationPipe({
       whitelist: true,
       forbidNonWhitelisted: true,
       transform: true,
