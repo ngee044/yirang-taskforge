@@ -1,6 +1,6 @@
 import { Injectable, Logger, OnApplicationShutdown } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import Redis from 'ioredis';
+import Redis, { Command } from 'ioredis';
 
 import { AppConfig } from '../config/configuration';
 import { REDIS_COMMAND_TIMEOUT_MS } from './timeouts';
@@ -47,6 +47,18 @@ function keys(job: Admission): string[] {
   return names;
 }
 
+// ioredis는 연결이 끊기거나 준비되지 않은 동안의 명령을 모아 두었다가 보낸다. 시간 초과로 이미 실패를 알린
+// 명령까지 보내면 500으로 답한 접수가 나중에 작업으로 저장된다
+class DeadlineRedis extends Redis {
+  private readonly failed = new WeakSet<Command>();
+
+  override sendCommand(...[command, stream]: Parameters<Redis['sendCommand']>): unknown {
+    if (this.failed.has(command)) return command.promise;
+    command.promise.catch(() => this.failed.add(command));
+    return super.sendCommand(command, stream);
+  }
+}
+
 // Redis 상태 조회/기록 어댑터.
 @Injectable()
 export class RedisService implements OnApplicationShutdown {
@@ -55,7 +67,7 @@ export class RedisService implements OnApplicationShutdown {
 
   constructor(config: ConfigService<AppConfig, true>) {
     const password = config.get('redisPassword', { infer: true });
-    this.client = new Redis({
+    this.client = new DeadlineRedis({
       host: config.get('redisHost', { infer: true }),
       port: config.get('redisPort', { infer: true }),
       db: config.get('redisDb', { infer: true }),
@@ -64,11 +76,18 @@ export class RedisService implements OnApplicationShutdown {
       // connectTimeout은 TCP 수립에만 적용된다. 연결은 되지만 응답하지 않는 서버에는
       // commandTimeout이 없으면 명령이 무기한 대기한다
       commandTimeout: REDIS_COMMAND_TIMEOUT_MS,
+      // commandTimeout은 연결을 닫지 않으므로, 응답이 끊긴 연결은 socketTimeout으로 버리고 새로 연결한다
+      socketTimeout: REDIS_COMMAND_TIMEOUT_MS,
       maxRetriesPerRequest: 2,
       lazyConnect: true,
     });
     // error 리스너가 없으면 ioredis가 재연결 실패마다 console.error로 스택을 출력해 구조적 로그를 우회한다
     this.client.on('error', (error: Error) => this.logger.warn(`redis error: ${error.message}`));
+    // ioredis 5는 연결이 닫혀도 socketTimeout 타이머를 지우지 않아 다음 연결까지 끊는다
+    this.client.on('close', () => {
+      clearTimeout(this.client['socketTimeoutTimer'] as NodeJS.Timeout | undefined);
+      this.client['socketTimeoutTimer'] = undefined;
+    });
   }
 
   async get(key: string): Promise<string | null> {
@@ -77,6 +96,8 @@ export class RedisService implements OnApplicationShutdown {
 
   async reserve(job: Admission): Promise<string> {
     const names = keys(job);
+    // 연결을 기다리다 기한 직전에 보내면 저장되고도 500을 답할 수 있으므로, 연결을 확인한 뒤 새 기한으로 보낸다
+    if (this.client.status !== 'ready') await this.client.ping();
     const prior = await this.client.eval(
       RESERVE,
       names.length,
