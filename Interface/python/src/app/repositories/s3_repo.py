@@ -11,8 +11,9 @@ from botocore.config import Config as BotoConfig
 class S3Repository:
     def __init__(self, region: str, endpoint_url: str, bucket: str) -> None:
         self._bucket = bucket
-        # LocalStack 등 커스텀 엔드포인트는 path-style 주소를 요구한다
-        addressing: dict[str, Any] = {"addressing_style": "path"} if endpoint_url else {}
+        # LocalStack 등 커스텀 엔드포인트는 path-style 주소를 요구한다. 주소 형식을 지정하지 않으면 botocore가
+        # 리전과 무관한 전역 주소로 서명해, us-east-1이 아닌 버킷이 업로드를 거절하거나 다른 주소로 돌려보낼 수 있다
+        addressing: dict[str, Any] = {"addressing_style": "path" if endpoint_url else "virtual"}
         self._client = boto3.client(
             "s3",
             region_name=region,
