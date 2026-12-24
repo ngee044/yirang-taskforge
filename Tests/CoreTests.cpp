@@ -179,7 +179,8 @@ namespace
 								 "fail) exit 7 ;;\n"
 								 "long) sleep 4 ;;\n"
 								 "signal) kill -TERM $$; echo signal-was-blocked ;;\n"
-								 "timeout) (sleep 2; echo survived > \"$2/descendant.txt\") & wait ;;\n"
+								 "leave) (sleep 1; echo survived > \"$2/left.txt\") & ;;\n"
+								 "timeout) echo progress; (sleep 2; echo survived > \"$2/descendant.txt\") & wait ;;\n"
 								 "esac\n";
 		std::filesystem::permissions(script, std::filesystem::perms::owner_all);
 		TaskDefinition definition{ "test", script.string(), "test fixture" };
@@ -204,15 +205,28 @@ namespace
 		require(pthread_sigmask(SIG_BLOCK, &signals, &previous) == 0, "cannot block test signal");
 		auto signaled = executor.execute(definition, { "signal" }, inputs, outputs, directory.path() / "stdout", 0, "task-id");
 		require(pthread_sigmask(SIG_SETMASK, &previous, nullptr) == 0, "cannot restore test signal mask");
-		require(signaled && signaled.value().exit_code != 0 && signaled.value().stdout_tail.empty(), "worker signal mask leaked into task");
+		require(signaled && signaled.value().exit_code == 128 + SIGTERM && signaled.value().stdout_tail.empty(),
+				"worker signal mask leaked into task or the signal was reported as an exit code");
+
+		auto missing = executor.execute({ "missing", "tasks/missing.sh", "" }, {}, inputs, outputs, directory.path() / "stdout", 0, "task-id");
+		require(!missing && missing.error().find('/') == std::string::npos, "missing executable exposed its path");
+		auto broken = directory.path() / "broken.sh";
+		std::ofstream(broken) << "#!/nonexistent\n";
+		std::filesystem::permissions(broken, std::filesystem::perms::owner_all);
+		auto unusable = executor.execute({ "broken", broken.string(), "" }, {}, inputs, outputs, directory.path() / "stdout", 0, "task-id");
+		require(!unusable && unusable.error().find('/') == std::string::npos, "launch failure exposed a source path");
+
+		auto left = executor.execute(definition, { "leave" }, inputs, outputs, directory.path() / "stdout", 0, "task-id");
+		require(left && left.value().exit_code == 0, "task with a background process failed");
 
 		TaskExecutor short_timeout({ definition }, directory.path().string(), 1);
 		auto started = std::chrono::steady_clock::now();
 		auto timed = short_timeout.execute(definition, { "timeout" }, inputs, outputs, directory.path() / "stdout", 30, "task-id");
-		require(!timed && timed.error().find("timed out after 1 seconds") != std::string::npos, "timeout was not capped");
+		require(!timed && timed.error().find("timed out after 1 seconds: progress") != std::string::npos, "timeout was not capped or lost the output so far");
 		require(std::chrono::steady_clock::now() - started < std::chrono::seconds(3), "timeout did not bound task execution");
 		std::this_thread::sleep_for(std::chrono::seconds(2));
 		require(!std::filesystem::exists(outputs / "descendant.txt"), "descendant survived timeout");
+		require(!std::filesystem::exists(outputs / "left.txt"), "background process outlived its task");
 
 		TaskExecutor capped({ definition }, directory.path().string(), 2);
 		auto large = capped.execute(definition, { "long" }, inputs, outputs, directory.path() / "stdout", 4294967297LL, "task-id");

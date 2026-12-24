@@ -61,6 +61,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         libstdc++6 \
         bash \
         coreutils \
+        tini \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --create-home --shell /usr/sbin/nologin taskforge
 
@@ -74,4 +75,6 @@ RUN mkdir -p /app/logs /app/dlq && chown -R taskforge:taskforge /app
 
 USER taskforge
 
+# 태스크가 남긴 프로세스는 PID 1의 자식이 됩니다. 워커는 이를 회수하지 않으므로 init이 맡습니다.
+ENTRYPOINT ["/usr/bin/tini", "--"]
 CMD ["/app/TaskForgeWorker", "--config_path", "/app/config/task_forge_worker_configurations.json"]
