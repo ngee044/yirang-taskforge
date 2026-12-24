@@ -13,6 +13,15 @@ from worker_recovery_test import docker, wait_for
 
 LOCALSTACK = "taskforge-localstack"
 IMAGES = {"go": 8080, "python": 8081, "js": 8082}
+HALF_REQUEST = """
+import socket, time
+connections = [socket.create_connection(host) for host in {hosts}]
+for connection in connections:
+    connection.sendall(b"POST /api/v1/jobs HTTP/1.1\\r\\nHost: x\\r\\nContent-Type: application/json\\r\\n")
+    connection.sendall(b"Content-Length: 40\\r\\n\\r\\n{{")
+print("sent", flush=True)
+time.sleep(60)
+"""
 
 
 def main() -> None:
@@ -22,6 +31,7 @@ def main() -> None:
     probe = f"{prefix}-probe"
     redis = f"{prefix}-redis"
     worker = f"{prefix}-worker"
+    client = f"{prefix}-client"
     scripts = Path(__file__).resolve().parent
 
     def aws(*args: str) -> str:
@@ -29,9 +39,9 @@ def main() -> None:
 
     with tempfile.TemporaryDirectory(prefix="dispatch-") as directory, ExitStack() as resources:
 
-        def run(name: str, image: str, *options: str) -> None:
-            container = docker("run", "-d", "--name", name, "--network", network, *options, image)
-            resources.callback(docker, "rm", "-f", container)
+        def run(name: str, image: str, *options: str, command: tuple[str, ...] = ()) -> None:
+            container = docker("run", "-d", "--name", name, "--network", network, *options, image, *command)
+            resources.callback(docker, "rm", "-f", "-v", container)
 
         aws("s3", "mb", f"s3://{prefix}")
         resources.callback(aws, "s3", "rb", f"s3://{prefix}", "--force")
@@ -116,6 +126,15 @@ def main() -> None:
                     assert logs.count(f"dispatch [{job}] sent attempts=") == 1
                     assert logs.count(f"job [{job}] done:") == 1
             print("PASS: worker dispatch and task completion counts")
+
+            # 본문을 보내다 멈춘 클라이언트가 있어도 유예 시간 안에 스스로 종료해야 합니다.
+            hosts = [(f"{prefix}-{lang}", port) for lang, port in IMAGES.items()]
+            run(client, "taskforge-api-python:latest", command=("python", "-c", HALF_REQUEST.format(hosts=hosts)))
+            wait_for(lambda: "sent" in docker("logs", client), "half-sent requests")
+            docker("stop", "-t", "9", *(host for host, _ in hosts))
+            codes = {host: json.loads(docker("inspect", host))[0]["State"]["ExitCode"] for host, _ in hosts}
+            assert 137 not in codes.values(), codes
+            print("PASS: APIs stop within the grace period while a request body is stalled")
         except BaseException:
             print(docker("logs", "--tail", "60", worker))
             raise

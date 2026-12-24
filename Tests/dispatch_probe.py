@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import socket
 import sys
 import threading
 import time
@@ -61,7 +62,7 @@ class QueueEndpoint(BaseHTTPRequestHandler):
             else:
                 self.reply(int(mode.removeprefix("broken-")), b"\xff")
             return
-        if mode in ("RequestTimeout", "RequestThrottled", "ValidationException"):
+        if mode in ("RequestTimeout", "RequestThrottled", "KmsThrottled", "ValidationException"):
             self.reply(400, {"__type": mode, "message": "test SQS error"})
             return
         if mode != "rejected":
@@ -84,6 +85,9 @@ class QueueEndpoint(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(data)))
         if code >= 400 and isinstance(body, dict):
             self.send_header("x-amzn-errortype", body["__type"])
+            if body["__type"] == "KmsThrottled":
+                # 실제 SQS는 이전 프로토콜의 오류 코드를 함께 보내며, Go와 Python SDK는 이 값을 사용합니다.
+                self.send_header("x-amzn-query-error", "KMS.ThrottlingException;Sender")
         self.end_headers()
         self.wfile.write(data)
 
@@ -190,6 +194,14 @@ def boundaries(lang: str) -> None:
         sqs.delete_message(QueueUrl=wire_url, ReceiptHandle=item["ReceiptHandle"])
     assert not accepted
 
+    # 요청 한도 안의 인자는 메시지 인코딩 때문에 SQS의 크기·문자 제한에 걸리면 안 됩니다.
+    for value in ("<>&" * 20000, "\ufffe\uffff"):
+        job = post(lang, {"task_name": "success", "arguments": ["wire", value]})["job_id"]
+        (item,) = sqs.receive_message(QueueUrl=wire_url, WaitTimeSeconds=2)["Messages"]
+        message = json.loads(item["Body"])
+        assert message["job_id"] == job and message["task"]["arguments"] == ["wire", value]
+        sqs.delete_message(QueueUrl=wire_url, ReceiptHandle=item["ReceiptHandle"])
+
     def stored_jobs() -> set[str]:
         return {
             key for key in db.scan_iter() if key not in ("taskforge:dispatch", "taskforge:healthcheck", "task_catalog")
@@ -238,6 +250,7 @@ def boundaries(lang: str) -> None:
     db.delete("taskforge:request:" + key)
     key = str(uuid.uuid4())
     post(lang, b'{"task_name":"success","extra":"\xed\xa0\x80"}', 400)
+    post(lang, b'{"task_name":"success","extra":' + b"[" * 20000 + b"]" * 20000 + b"}", 400)
     post(lang, b'{"task_name":"\xed\xa0\x80"}', 400, chunked=True)
     # 청크 경계가 한 글자의 UTF-8 바이트열 중간에 놓입니다.
     request = json.dumps(with_files("valid", task="한"), ensure_ascii=False, separators=(",", ":"))
@@ -252,8 +265,8 @@ def boundaries(lang: str) -> None:
                 assert response["job_id"] == job
     db.zrem("taskforge:dispatch", job)
     db.delete(job, "taskforge:pending:" + job, "taskforge:request:" + key)
-    assert stored_jobs() == before and len(calls) == initial + 5
-    print(f"PASS {lang}: byte, count, UTF-8 and numeric boundaries; 5 FIFO bodies verified")
+    assert stored_jobs() == before and len(calls) == initial + 7
+    print(f"PASS {lang}: byte, count, UTF-8 and numeric boundaries; 7 FIFO bodies verified")
 
 
 def fault_scenarios() -> list[str]:
@@ -269,6 +282,7 @@ def fault_scenarios() -> list[str]:
             "missing-id",
             "missing-code",
             "RequestThrottled",
+            "KmsThrottled",
             "RequestTimeout",
             "lost-reply",
             "fast-worker",
@@ -370,6 +384,87 @@ def expired_dispatch() -> None:
     print("PASS: expired queue dispatch terminated without creating a second job")
 
 
+def invalid_dispatch() -> None:
+    key = f"jobs/{uuid.uuid4()}/inputs/keep.txt"
+    s3.put_object(Bucket=prefix, Key=key, Body=b"input of another job")
+    for damaged in (False, True):
+        job = str(uuid.uuid4())
+        pending = "taskforge:pending:" + job
+        body = {
+            "job_id": job,
+            "mode": "execute",
+            "task": {"name": "success", "arguments": []},
+            "download_s3": [{"bucket": prefix, "key": key, "method": "GET"}],
+            "output_prefix": f"jobs/{job}/outputs/",
+            "enqueued_at": "2026-12-24T00:00:00Z",
+        }
+
+        def store(publish_until: int, raw: str = "", *, job: str = job, body: dict = body) -> None:
+            entry = {"body": json.dumps(body), "group_id": "request", "upload_until": 0, "publish_until": publish_until}
+            db.set("taskforge:pending:" + job, raw or json.dumps(entry))
+            db.zadd("taskforge:dispatch", {job: 0})
+
+        db.set(job, json.dumps({"job_id": job, "task_name": "success", "status": "queued"}))
+        if damaged:
+            store(0, "{")
+        else:
+            # 설정이 다른 워커가 처리할 수 있으므로 발행 시한 전에는 종결하지 않습니다.
+            store(int(time.time()) + 60)
+            wait(lambda job=job: db.zscore("taskforge:dispatch", job) > 0, "invalid record postponed")
+            assert status(job)["status"] == "queued" and db.exists(pending)
+            stuck = [str(uuid.uuid4()) for _ in range(20)]
+            for other in stuck:
+                store(int(time.time()) + 60, job=other)
+            created = post("go", with_files("next.txt"))
+            storage(created["upload_urls"][0]["upload_url"], b"one")
+            wait(
+                lambda job=created["job_id"]: status(job).get("status") == "done",
+                "job behind unusable records",
+                timeout=8,
+            )
+            db.zrem("taskforge:dispatch", *stuck)
+            db.delete(*("taskforge:pending:" + other for other in stuck))
+            store(int(time.time()) - 1)
+        wait(lambda job=job: status(job)["status"] == "failed", "invalid record expiry")
+        assert status(job)["failure_reason"].startswith("invalid dispatch") and status(job)["task_name"] == "success"
+        assert not db.exists(pending) and db.zscore("taskforge:dispatch", job) is None
+    assert s3.get_object(Bucket=prefix, Key=key)["Body"].read() == b"input of another job"
+    s3.delete_object(Bucket=prefix, Key=key)
+    print("PASS: unusable dispatch records expire without touching their inputs or delaying other jobs")
+
+
+def burst() -> None:
+    """Redis 연결 수보다 많은 요청이 한꺼번에 와도 기다릴 뿐 실패하지 않아야 합니다."""
+    count = 300
+    for lang in ports:
+        together = threading.Barrier(count)
+
+        def request(_: int, lang: str = lang, together: threading.Barrier = together) -> int:
+            conn = http.client.HTTPConnection(f"{prefix}-{lang}", ports[lang], timeout=12)
+            try:
+                conn.connect()
+                together.wait(12)
+                conn.request("GET", "/api/v1/tasks")
+                return conn.getresponse().status
+            finally:
+                conn.close()
+
+        with ThreadPoolExecutor(count) as pool:
+            codes = list(pool.map(request, range(count)))
+        assert codes == [200] * count, (lang, {code: codes.count(code) for code in codes})
+    print(f"PASS: {count} simultaneous reads succeed on every API")
+
+
+def unfinished_body() -> None:
+    """본문이 끝나지 않는 요청은 응답할 수 있는 시간 안에 거절해야 합니다."""
+    with socket.create_connection((f"{prefix}-go", ports["go"]), timeout=28) as conn:
+        conn.sendall(b"POST /api/v1/jobs HTTP/1.1\r\nHost: go\r\nContent-Type: application/json\r\n")
+        conn.sendall(b"Content-Length: 23\r\n\r\n{")
+        reply = conn.recv(4096)
+    assert reply.startswith(b"HTTP/1.1 400 "), reply
+    print("PASS: go rejects a request whose body never completes")
+
+
 def main() -> None:
     for lang in ports:
         wait(lambda lang=lang: ready(lang), f"API {lang}")
@@ -377,12 +472,18 @@ def main() -> None:
         thread = threading.Thread(target=proxy.serve_forever, daemon=True)
         thread.start()
         sqs.create_queue(QueueName=wire_url.rsplit("/", 1)[-1], Attributes={"FifoQueue": "true"})
+        background = ThreadPoolExecutor(1)
         try:
+            unfinished = background.submit(unfinished_body)
+            burst()
             for lang in ports:
                 boundaries(lang)
             uploads()
             expired_dispatch()
+            invalid_dispatch()
+            unfinished.result()
         finally:
+            background.shutdown()
             proxy.shutdown()
             thread.join()
             sqs.delete_queue(QueueUrl=wire_url)
