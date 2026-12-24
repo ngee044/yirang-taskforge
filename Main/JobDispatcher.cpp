@@ -287,7 +287,7 @@ auto JobDispatcher::process_one(void) -> std::expected<bool, std::string>
 				{
 					update(raw, now_ms() + 5000);
 				}
-				return std::unexpected(std::format("dispatch [{}]: {}", id, ready.error()));
+				return skip(std::format("dispatch [{}]: {}", id, ready.error()));
 			}
 			if (ready && !*ready && now / 1000 <= upload_until)
 			{

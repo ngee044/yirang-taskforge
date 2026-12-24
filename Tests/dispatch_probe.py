@@ -415,6 +415,12 @@ def invalid_dispatch() -> None:
             stuck = [str(uuid.uuid4()) for _ in range(20)]
             for other in stuck:
                 store(int(time.time()) + 60, job=other)
+            for _ in range(12):
+                # 키 없이 조회할 수 없는 SSE-C 객체는 HEAD가 400입니다.
+                other = post("go", with_files("sealed.txt"))["job_id"]
+                sealed = {"SSECustomerAlgorithm": "AES256", "SSECustomerKey": "0" * 32}
+                s3.put_object(Bucket=prefix, Key=f"jobs/{other}/inputs/sealed.txt", Body=b"x", **sealed)
+                stuck.append(other)
             created = post("go", with_files("next.txt"))
             storage(created["upload_urls"][0]["upload_url"], b"one")
             wait(
