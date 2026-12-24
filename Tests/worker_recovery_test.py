@@ -118,7 +118,8 @@ def main() -> None:
             "loop": 'ln -s loop "$2/loop"',
             "dangling": 'ln -s missing.txt "$2/gone.txt"',
             "escape": 'ln -s /app/config/task_forge_worker_configurations.json "$2/leak.json"',
-            "links": 'cd "$2"; echo x > a.txt; ln -s a.txt b.txt; mkdir sub; echo x > sub/c.txt; chmod 555 sub',
+            "nested": 'mkdir "$2/sub"; echo x > "$2/sub/c.txt"; chmod 555 "$2/sub"',
+            "links": 'cd "$2"; echo x > a.txt; ln -s a.txt b.txt; mkdir "empty\nline"',
             "leave": "sleep 300 &",
             "flaky": 'if [ -e /app/dlq/flaky ]; then printf %s "$3"; else touch /app/dlq/flaky; echo first; exit 5; fi',
         }
@@ -371,6 +372,7 @@ def main() -> None:
                 ("loop", 0, "cannot upload output [loop]"),
                 ("dangling", 0, "cannot upload output [gone.txt]"),
                 ("escape", 0, "leads outside the job directory"),
+                ("nested", 0, "cannot upload output [sub]"),
             ):
                 job = str(uuid.uuid4())
                 send(job, task_name, dlq_try_count=3)
@@ -382,7 +384,7 @@ def main() -> None:
             send(linked, "links")
             wait_for(lambda: document(linked).get("status") == "done" and queue_size() == 0, "links inside the job")
             assert {file["filename"] for file in document(linked)["result_download_url"]} == {"a.txt", "b.txt"}
-            assert f'job [{linked}] output ["sub"] skipped' in docker("logs", worker_name)
+            assert rf'job [{linked}] output ["empty\nline"] skipped' in docker("logs", worker_name)
             leftovers = docker("exec", worker_name, "find", "/tmp", "-maxdepth", "1", "-name", "taskforge-*")
             assert not leftovers, leftovers
             print("PASS: exit codes, signals and unusable output files end in failed with a reason")

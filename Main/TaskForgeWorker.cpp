@@ -991,6 +991,11 @@ auto TaskForgeWorker::upload_outputs(JobState& state, const std::string& output_
 			// 순환하거나 대상이 없는 링크처럼 열 수 없는 출력을 빠뜨린 채 완료로 처리하지 않습니다.
 			return std::unexpected(std::format("cannot upload output [{}]: {}", filename, status_error.message()));
 		}
+		if (type == std::filesystem::file_type::directory && !std::filesystem::is_empty(entry->path(), status_error))
+		{
+			// 결과 이름에는 경로를 담을 수 없습니다. 하위 디렉터리의 파일을 빠뜨린 채 완료로 처리하지 않습니다.
+			return std::unexpected(std::format("cannot upload output [{}]: files in subdirectories are not supported", filename));
+		}
 		if (type != std::filesystem::file_type::regular)
 		{
 			Logger::handle().write(LogTypes::Warning,
