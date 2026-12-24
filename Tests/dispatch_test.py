@@ -22,6 +22,22 @@ for connection in connections:
 print("sent", flush=True)
 time.sleep(60)
 """
+RESENT_ADMISSION = """
+const { ConfigService } = require('@nestjs/config');
+const { RedisService } = require('./dist/infra/redis.service');
+const redis = new RedisService(new ConfigService({ redisHost: process.env.REDIS_HOST, redisPort: 6379, redisDb: 0 }));
+(async () => {
+  for (const requestKey of ['', 'taskforge:request:resent']) {
+    const job = {
+      jobId: `resent${requestKey.length}`, status: '{}', pending: '{"resent":true}',
+      ttl: 60, dueMs: Date.now() + 60000, requestKey, replay: '{}',
+    };
+    const answers = [await redis.reserve(job), await redis.reserve(job), await redis.finish(job, '')];
+    if (JSON.stringify(answers) !== '["","",true]') throw new Error(JSON.stringify(answers));
+  }
+  await redis.onApplicationShutdown();
+})().catch((error) => { console.error(String(error)); process.exit(1); });
+"""
 
 
 def main() -> None:
@@ -126,6 +142,10 @@ def main() -> None:
                     assert logs.count(f"dispatch [{job}] sent attempts=") == 1
                     assert logs.count(f"job [{job}] done:") == 1
             print("PASS: worker dispatch and task completion counts")
+
+            # ioredis는 연결을 바꾸면 응답을 받지 못한 접수를 다시 보내므로, 같은 접수가 두 번 도착해도 성공해야 합니다.
+            docker("exec", f"{prefix}-js", "node", "-e", RESENT_ADMISSION)
+            print("PASS: js: an admission resent after a reconnect does not collide with itself")
 
             # 본문을 보내다 멈춘 클라이언트가 있어도 유예 시간 안에 스스로 종료해야 합니다.
             hosts = [(f"{prefix}-{lang}", port) for lang, port in IMAGES.items()]
