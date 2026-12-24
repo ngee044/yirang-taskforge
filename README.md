@@ -191,7 +191,7 @@ cd Interface/python
 python3 -m venv .venv && .venv/bin/pip install -e ".[dev]"
 AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test \
 SQS_REQUEST_QUEUE_URL=... AWS_ENDPOINT_URL=http://localhost:4566 \
-  .venv/bin/uvicorn app.main:app --app-dir src --port 8081
+  .venv/bin/uvicorn app.main:app --app-dir src --port 8081 --timeout-graceful-shutdown 5
 
 # NestJS
 cd Interface/js
@@ -212,12 +212,13 @@ SQS_REQUEST_QUEUE_URL=... AWS_ENDPOINT_URL=http://localhost:4566 npm start
 | E2E | `docker/scripts/e2e_test.sh` |
 | Redis 장애·SQS 복구 | Compose 기동 후 `python3 Tests/worker_recovery_test.py` |
 | 재요청·업로드·발행 복구 | Compose 기동 후 `python3 Tests/dispatch_test.py` |
+| 대용량·느린 전송 | Compose 기동 후 `python3 Tests/transfer_test.py` |
 
 Go/Python/JS 명령은 해당 `Interface/` 서비스 디렉터리에서, 나머지는 프로젝트 루트에서 실행합니다.
 
 ## 새 태스크 추가하기
 
-1. `Main/tasks/`에 실행 파일을 추가하고 실행 권한을 부여합니다(예시 `chmod +x Main/tasks/example.sh`). 태스크는 `<executable> <inputs_dir> <outputs_dir> [args...]` 순서로 호출되며 결과를 `outputs_dir`에 쓰고 성공 시 0으로 종료해야 합니다.
+1. `Main/tasks/`에 실행 파일을 추가하고 실행 권한을 부여합니다(예시 `chmod +x Main/tasks/example.sh`). 태스크는 `<executable> <inputs_dir> <outputs_dir> [args...]` 순서로 호출되며 결과를 `outputs_dir` 바로 아래에 쓰고 성공 시 0으로 종료해야 합니다. 하위 디렉터리에 쓴 파일, 작업 디렉터리 밖의 파일을 가리키거나 대상이 없는 링크, UTF-8이 아닌 파일명은 제공할 수 없어 작업이 실패합니다. 태스크가 끝나면 같은 프로세스 그룹에 남은 하위 프로세스도 종료됩니다. `setsid`로 그룹을 벗어난 프로세스는 정리하지 않습니다.
 2. 실행 환경에 맞는 설정의 `task_whitelist`에 `name`과 워커 실행 파일 기준의 상대 경로 `executable`(예시 `tasks/example.sh`)을 등록합니다.
    - **로컬**에서는 `Main/task_forge_worker_configurations.json`을 수정합니다. 프로젝트 루트에서 `./build.sh`를 다시 실행해 설정과 태스크를 `build/out/`에 복사한 뒤 `./build/out/TaskForgeWorker`를 재기동합니다.
    - **Compose**에서는 `docker/config/task_forge_worker_configurations.json`을 수정합니다. 기존 스택이 실행 중이면 `docker/`에서 `docker compose up -d --build --no-deps --force-recreate worker`를 실행합니다. 새 이미지의 `/app/tasks/`에 태스크가 포함되고 워커만 교체됩니다.

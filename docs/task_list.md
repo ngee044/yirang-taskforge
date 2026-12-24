@@ -3,11 +3,11 @@
 | 항목 | 내용 |
 |---|---|
 | 문서 ID | YTF-TSK-001 |
-| 버전 | 1.4.0 |
+| 버전 | 1.5.0 |
 | 기준 표준 | ISO/IEC/IEEE 29148:2018, ISO/IEC/IEEE 12207:2017 |
-| 작성일 / 최종 수정일 | 2026-11-07 / 2026-12-23 |
+| 작성일 / 최종 수정일 | 2026-11-07 / 2026-12-24 |
 | 상태 | Active |
-| 대상 커밋 | `9912846` |
+| 대상 커밋 | `b62223e` |
 
 ## 1. 범위
 
@@ -35,9 +35,9 @@
 |---|---|---|---|---|---|
 | T-001 | P0 추적성 | docs Git 추적, 중복 본문 통합·ISO 추적 복원 | docs·README·gitignore, 중 | 독립 문서 감사·ID/링크 대조 | `baecce4`, 완료 |
 | T-002 | P1 컨벤션 | `.clang-format:39` Latest, 기존 C++ 포맷 정비 | 설정·Main, 소 | clang-format 19/22·빌드 | `b4f3a05`, 완료 |
-| T-003 | P1 종료 | Logger 시작 전 신호 차단, main의 sigwait 후 종료 (`Main/main.cpp:19`) | 진입점, 중 | CTest startup_shutdown·격리 정상 SIGTERM | `f951f41`, 완료 |
-| T-004 | P1 실행 제한 | 프로세스 그룹 SIGKILL·자식 신호 마스크 복원 (`Main/TaskExecutor.cpp:27`) | 실행기, 중 | CTest executor: timeout cap·자손·신호 | `fb22b8d`, 완료 |
-| T-005 | P1 상태 일관성 | Redis nil/오류 구분·expected 전파·ACK 보류 (`Main/JobState.cpp:85`) | 워커 상태·실패 분기, 중 | 격리 읽기/쓰기 오류·복구·재수신 | `a676d7d`, 완료 |
+| T-003 | P1 종료 | Logger 시작 전 신호 차단, main의 sigwait 후 종료 (`Main/main.cpp:22`) | 진입점, 중 | CTest startup_shutdown·격리 정상 SIGTERM | `f951f41`, 완료 |
+| T-004 | P1 실행 제한 | 프로세스 그룹 SIGKILL·자식 신호 마스크 복원 (`Main/TaskExecutor.cpp:29`) | 실행기, 중 | CTest executor: timeout cap·자손·신호 | `fb22b8d`, 완료 |
+| T-005 | P1 상태 일관성 | Redis nil/오류 구분·expected 전파·ACK 보류 (`Main/JobState.cpp:87`) | 워커 상태·실패 분기, 중 | 격리 읽기/쓰기 오류·복구·재수신 | `a676d7d`, 완료 |
 | T-006 | P1 readiness | 전체 3초 예산·외부 unavailable·내부 경계 로그 | API 3종, 중 | Go deadline/cancel, Python 동시 시작/timeout, JS 가상 3초 | `3ca5174`, 완료 |
 | T-007 | P1 입력 처리 | wordcount/checksum dotglob로 숨김 입력 처리 | 태스크 2개, 소 | CTest task_scripts: 숨김/혼합/빈 입력 | `f1d29a9`, 완료 |
 | T-008 | P2 구조 | Go Get(value,found,error), JS Pick+기존 Inject 토큰; fake 이중 단언 제거 | Go/JS 서비스·테스트, 중 | 오류/부재·선기록 순서·key 검증·언어 게이트 | `5358496`, 완료 |
@@ -53,11 +53,26 @@
 
 | ID | 우선순위·분류 | 수정 범위·근거 | 영향·비용 | 검증 | 커밋·상태 |
 |---|---|---|---|---|---|
-| T-012 | P0 상태 무결성 | 예약 키 보호와 NUL 거부, 스키마 오류 시에도 종결 상태 유지 (`Main/MessageValidation.cpp:20`, `Main/TaskForgeWorker.cpp:481`) | 메시지 검증·상태 처리, 중 | TC-WRK-01, IT-14/21/28, SPR-008/009 | `a0fc540`, `fb72ebf`, 완료 |
-| T-013 | P0 입력 무결성 | 요청 타입과 이름 중복 검사, 시도별 경로 격리, S3 입력 생성·부분 쓰기 실패 감지 (`Main/TaskForgeWorker.cpp:115`, `:710`, `:751`) | API 3종·워커, 중 | TC-IF-06/07, IT-05/06/31/32, SPR-009–011 | `94d8559`, `fb72ebf`, `bb9e2bf`, 완료 |
-| T-014 | P1 실패 처리 | DLQ 쓰기·닫기 오류와 횟수 범위 검증, 유효한 설정만 등록, timeout 축소 방지 (`Main/TaskDLQ.cpp:26`, `Main/Configurations.cpp:267`, `Main/TaskExecutor.cpp:86`) | DLQ·설정·실행기, 소 | TC-WRK-02/03, IT-17, SPR-012/013 | `d7a29e2`, 완료 |
-| T-015 | P0 결과 보존 | 끝 개행이 다른 입력별 결과 보존, 증분 빌드의 태스크·설정 복사 검증 (`Main/tasks/wordcount.sh:14`, `Main/tasks/checksum.sh:21`, `Main/CMakeLists.txt:45`) | 스크립트 2종·CMake, 소 | IT-29, SPR-014, 결과 18건과 증분 빌드 산출물 대조 | `7eda21e`, 완료 |
+| T-012 | P0 상태 무결성 | 예약 키 보호와 NUL 거부, 스키마 오류 시에도 종결 상태 유지 (`Main/MessageValidation.cpp:34`, `Main/TaskForgeWorker.cpp:635`) | 메시지 검증·상태 처리, 중 | TC-WRK-01, IT-14/21/28, SPR-008/009 | `a0fc540`, `fb72ebf`, 완료 |
+| T-013 | P0 입력 무결성 | 요청 타입과 이름 중복 검사, 시도별 경로 격리, S3 입력 생성·부분 쓰기 실패 감지 (`Main/TaskForgeWorker.cpp:194`, `:885`, `:122`) | API 3종·워커, 중 | TC-IF-06/07, IT-05/06/31/32, SPR-009–011 | `94d8559`, `fb72ebf`, `bb9e2bf`, 완료 |
+| T-014 | P1 실패 처리 | DLQ 쓰기·닫기 오류와 횟수 범위 검증, 유효한 설정만 등록, timeout 축소 방지 (`Main/TaskDLQ.cpp:27`, `Main/Configurations.cpp:269`, `Main/TaskExecutor.cpp:90`) | DLQ·설정·실행기, 소 | TC-WRK-02/03, IT-17, SPR-012/013 | `d7a29e2`, 완료 |
+| T-015 | P0 결과 보존 | 끝 개행이 다른 입력별 결과 보존, 증분 빌드의 태스크·설정 복사 검증 (`Main/tasks/wordcount.sh:14`, `Main/tasks/checksum.sh:21`, `Main/CMakeLists.txt:47`) | 스크립트 2종·CMake, 소 | IT-29, SPR-014, 결과 18건과 증분 빌드 산출물 대조 | `7eda21e`, 완료 |
 | T-016 | P1 의존성 | JS 빌드 중 발견한 감사 지적에 대해 선언 범위 내 잠금 파일 갱신 (`Interface/js/package-lock.json:1707`, `:6873`) | JS 의존성, 소 | SPR-015, Node 22·26 빌드와 Jest, E2E, 전체·운영 감사 | `3e615c8`, 완료 |
+
+### 2.3 장애·경계 시험에서 완료한 작업
+
+`58a5517`에서 외부 서비스 중단, 느리거나 멈춘 전송, 동시 요청, 잘못된 출력과 메시지, 지원 환경 차이를 시험해 결함 46건을 재현했습니다. 요구사항 31개의 범위 안에서 수정했으며 결함별 재현 값은 [SPR](SPR.md), 수정 전후 비교는 [검증 보고서](VERIFICATION.md#장애경계-시험)에 있습니다.
+
+| ID | 우선순위·분류 | 수정 범위·근거 | 영향·비용 | 검증 | 커밋·상태 |
+|---|---|---|---|---|---|
+| T-022 | P0 큐 정체·정보 노출 | 작업 하나의 출력이나 완료 기록이 큐 전체를 멈추지 않도록 종결하고, 작업 디렉터리 밖의 파일을 가리키는 출력 링크, 바꿔 놓은 stdout 파일, 이미지 파일의 교체·하드 링크와 내부 경로의 노출 차단. 가시성 시간을 넘긴 작업은 재수신 뒤 삭제하고 재시도 상한 유지 (`Main/JsonText.cpp:19`, `Main/TaskForgeWorker.cpp:709`, `:1009`, `Main/TaskExecutor.cpp:205`, `Main/TaskForgeWorker.cpp:532`, `docker/Dockerfile.worker:74`) | 워커·이미지, 중 | TC-WRK-03/04, IT-46/47/48/56/57/58, SPR-021/022 | `2b0eb8e`, `ed76dd2`, `e2d0093`, 완료 |
+| T-023 | P0 파일 전송·결과 누락 | 파일을 스트리밍하고 전체 시간 대신 정체를 제한, 멀티파트 입력 허용, 하위 디렉터리에 쓴 결과나 대상이 없는 링크를 빠뜨린 완료 차단 (`Main/TaskForgeWorker.cpp:89`, `:125`, `:997`) | 워커, 대 | IT-47/52/53/54/61, SPR-023/024 | `2b0eb8e`, `b62223e`, 완료 |
+| T-024 | P1 메시지·발행 | 다른 객체를 가리키는 S3 키 거부, 처리할 수 없는 발행 기록의 종결과 분리, SQS가 거절하는 문자 변환 (`Main/MessageValidation.cpp:20`, `Main/JobDispatcher.cpp:171`, `Interface/golang/internal/service/job.go:250`) | 워커·API 3종, 중 | TC-IF-09, TC-WRK-01, IT-38/45/50, SPR-025/026/032 | `05225bb`, `e2d0093`, `9182a02`, 완료 |
+| T-025 | P1 실행 결과·복구 | 태스크가 남긴 프로세스 정리, 비정상 종료와 시간 초과의 결과 기록, 비 ASCII 단어 수, 임대 해제, 백로그 재조정, 큐 오류 로그 (`Main/TaskExecutor.cpp:162`, `Main/JobState.cpp:185`, `Main/TaskForgeWorker.cpp:591`) | 워커·태스크 1종, 중 | TC-WRK-03, IT-27/29/47/49/50/51/55, SPR-027/028 | `ed76dd2`, `2b0eb8e`, 완료 |
+| T-026 | P1 API 장애 대응 | JS의 무응답 Redis 연결 교체, Python의 연결·스레드 대기와 리전 주소 서명, 느린 본문과 종료 시간 제한, 준비 점검·거절 판정·응답 필드 통일 (`Interface/js/src/infra/redis.service.ts:80`, `Interface/python/src/app/repositories/redis_repo.py:68`, `Interface/golang/cmd/api/main.go:73`) | API 3종, 중 | TC-IF-10/11/12/13/14, IT-01/11/12/35/39/43/44, SPR-029/030/031/033/034 | `04e6148`, `7a2cba3`, `2dc3f82`, `957a701`, `2e85af5`, `370cbb2`, `12d4dc0`, `8aa3a81`, `4c7f0bf`, 완료 |
+| T-027 | P2 설정·빌드·기동 | 설치되지 않은 로캘 대체, 잘못된 정수 설정 경고, Ubuntu 24.04와 Xcode.app이 없는 macOS의 빌드, 재시작 정책과 실행 명령, 기동 중 종료 시험 보강 (`Main/main.cpp:40`, `Main/Configurations.cpp:209`, `build.sh:39`) | 워커·빌드·Compose·README, 소 | IT-17/26/59/60, SPR-035 | `8d0223b`, `f0c159f`, 완료 |
+
+T-023의 수정으로 하위 디렉터리에 결과를 쓰는 태스크는 재시도까지 실행한 뒤 `done` 대신 `failed`로 끝납니다. 기존 배포에 이런 태스크가 있으면 결과를 `outputs_dir` 바로 아래에 쓰도록 바꿔야 합니다.
 
 ## 3. 설계 개선 작업과 완료 근거
 
@@ -68,40 +83,40 @@
 `FR-WRK-01` · `FR-WRK-03` · `FR-WRK-04` · `FR-WRK-06` · `FR-WRK-10` · `NFR-REL-01` / ADR-15 / IT-28·33·34·37 / SPR-016
 
 - [x] **설계** 재수신으로 발생하는 중복 실행과 태스크가 외부에 남기는 효과를 구분했습니다. 실행 중에는 Redis 임대가 동시 실행을 막고, 모든 결과 업로드 후에는 S3 완료 기록을 재사용합니다. 기록이 저장되기 전이나 보관 기간 뒤의 재실행에 대비해 태스크도 `TASKFORGE_JOB_ID`로 중복을 방지해야 합니다.
-- [x] **구현** `ea0b087`, `b6b2937`, `ef2cfa2`에서 실행 소유자 확인, 조건부 완료 기록 저장, 결과 URL 재서명, 상태 오류 시 원본 보존을 적용했습니다. 기본 임대는 90초이며 로컬 버킷의 완료 기록 만료 규칙은 14일입니다. 근거는 `Main/JobState.cpp:109`, `Main/TaskExecutor.cpp:116`, `Main/CompletionStore.cpp:18`·`:63`, `Main/TaskForgeWorker.cpp:644`입니다.
-- [x] **검증** 변경 전에는 완료 기록 실패 후 태스크가 두 번 호출됐습니다. 워커 두 개와 가시성 2초인 큐에서 Redis의 `done` 쓰기 거부, 재시작, 상태 만료, 종결 후 재수신을 거쳐 호출과 외부 기록이 각각 1회였고 원본은 복구 후 삭제됐습니다. 읽을 수 없는 출력은 완료 기록과 결과 URL을 만들지 않았습니다(`Tests/worker_recovery_test.py:305`, `:355`).
+- [x] **구현** `ea0b087`, `b6b2937`, `ef2cfa2`에서 실행 소유자 확인, 조건부 완료 기록 저장, 결과 URL 재서명, 상태 오류 시 원본 보존을 적용했습니다. 기본 임대는 90초이며 로컬 버킷의 완료 기록 만료 규칙은 14일입니다. 근거는 `Main/JobState.cpp:111`, `Main/TaskExecutor.cpp:120`, `Main/CompletionStore.cpp:19`·`:83`, `Main/TaskForgeWorker.cpp:819`입니다.
+- [x] **검증** 변경 전에는 완료 기록 실패 후 태스크가 두 번 호출됐습니다. 워커 두 개와 가시성 2초인 큐에서 Redis의 `done` 쓰기 거부, 재시작, 상태 만료, 종결 후 재수신을 거쳐 호출과 외부 기록이 각각 1회였고 원본은 복구 후 삭제됐습니다. 읽을 수 없는 출력은 완료 기록과 결과 URL을 만들지 않았습니다(`Tests/worker_recovery_test.py:339`, `:455`).
 
 ### T-018 SQS 발행 실패와 결과 불명 복구
 
 `FR-JOB-01` · `FR-JOB-02` · `FR-QUE-01` · `FR-WRK-10` · `NFR-REL-01` / ADR-03·16 / IT-11·35·36 / SPR-017
 
 - [x] **설계** 이전에는 발행 거절 후 500만 반환하고 `queued`가 남았습니다. API는 최초 상태와 발행 대기를 함께 기록합니다. 거절이 확정되면 최초 문서가 그대로인 경우에만 실패로 바꿉니다. 불명확하면 작업 ID를 202로 반환하고 워커가 같은 FIFO 중복 제거 ID로 복구합니다.
-- [x] **구현** `eacc938`, `a58951b`, `349c9fe`, `fc543a0`, `0511dd2`, `9912846`에서 세 API의 선택적 `Idempotency-Key`와 발행 기한을 적용했습니다. 세 API와 워커는 SQS 응답에 `MessageId`가 있어야 발행을 확정합니다. 입력 없는 작업의 첫 복구 시점은 접수 20초 뒤입니다. 발행 확인 기한은 접수 또는 입력 준비 후 120초이며 워커가 다음 처리 시 미확인 건을 종결합니다. 입력 대기에는 이 시간을 쓰지 않습니다. 시도 횟수와 소요 시간은 워커 로그에 남습니다(`Interface/golang/internal/service/job.go:130`, `Interface/python/src/app/services/job_service.py:57`, `Interface/js/src/jobs/jobs.service.ts:62`, `Main/JobDispatcher.cpp:77`·`:272`).
-- [x] **검증** 세 API의 확정 거절, 전송 전 단절, 전송 후 응답 유실·손상, 응답 ID나 서비스 오류 코드 누락, 요청 제한과 시간 초과, 워커 선완료를 재현했습니다. 같은 키로 15개 동시 요청이 ID와 두 입력에 대한 URL을 공유했고 다른 입력은 409였습니다. 기한이 지난 미확인 건은 실패 사유와 원래 ID를 유지했습니다. Redis 정상 재시작 후에도 기존 URL로 업로드해 완료했습니다(`Tests/dispatch_probe.py:259`, `:299`, `:355`).
+- [x] **구현** `eacc938`, `a58951b`, `349c9fe`, `fc543a0`, `0511dd2`, `9912846`에서 세 API의 선택적 `Idempotency-Key`와 발행 기한을 적용했습니다. 세 API와 워커는 SQS 응답에 `MessageId`가 있어야 발행을 확정합니다. 입력 없는 작업의 첫 복구 시점은 접수 20초 뒤입니다. 발행 확인 기한은 접수 또는 입력 준비 후 120초이며 워커가 다음 처리 시 미확인 건을 종결합니다. 입력 대기에는 이 시간을 쓰지 않습니다. 시도 횟수와 소요 시간은 워커 로그에 남습니다(`Interface/golang/internal/service/job.go:131`, `Interface/python/src/app/services/job_service.py:62`, `Interface/js/src/jobs/jobs.service.ts:62`, `Main/JobDispatcher.cpp:80`·`:331`).
+- [x] **검증** 세 API의 확정 거절, 전송 전 단절, 전송 후 응답 유실·손상, 응답 ID나 서비스 오류 코드 누락, 요청 제한과 시간 초과, 워커 선완료를 재현했습니다. 같은 키로 15개 동시 요청이 ID와 두 입력에 대한 URL을 공유했고 다른 입력은 409였습니다. 기한이 지난 미확인 건은 실패 사유와 원래 ID를 유지했습니다. Redis 정상 재시작 후에도 기존 URL로 업로드해 완료했습니다(`Tests/dispatch_probe.py:272`, `:313`, `:369`).
 
 ### T-019 워커 Redis 시간 제한과 종료 예산
 
 `NFR-REL-02` · `FR-OPS-02` · `FR-WRK-01` / ADR-17 / IT-17·22·26·28·34·37 / SPR-018
 
-- [x] **설계** Redis 연결, 소켓 입출력 대기, 기동 재시도 예산 기본값을 1초·2초·15초로 정했습니다. 종료 요청 후 새 출력 업로드를 시작할 수 있는 시간은 35초, Compose 종료 유예는 90초입니다. 소켓 대기 설정만으로 DNS나 전체 작업의 경과 시간까지 제한할 수 없습니다.
-- [x] **구현** `d948989`, `b6b2937`, `ef2cfa2`에서 기존 CppToolkit `a3392056`의 Redis 타깃이 연결하는 redis++의 옵션을 적용했습니다. 별도 서브모듈 갱신 없이 빈 키와 통신 오류를 구별합니다. 잘못된 설정은 기동 시 거부합니다(`Main/Configurations.cpp:141`, `Main/TaskForgeWorker.cpp:212`·`:257`).
-- [x] **검증** 격리 Redis 정지 중 읽기·완료 쓰기와 신규 워커 기동이 유한 시간 내 실패했습니다. 처리 중 SIGTERM을 보내 원본이 유지됨을 확인했고 재개 후 종결·ACK를 대조했습니다. SIGTERM 처리 중 가시성이 만료돼 다른 워커가 원본을 받아도 같은 작업의 태스크 호출과 외부 기록은 각 1회였습니다. 시간 측정과 제한값은 [검증 결과](VERIFICATION.md), 자동 시험은 `Tests/worker_recovery_test.py:405`에 있습니다.
+- [x] **설계** Redis 연결, 소켓 입출력 대기, 기동 재시도 예산 기본값을 1초·2초·15초로 정했습니다. 종료 요청 후 출력 전송을 계속하는 시간은 35초, Compose 종료 유예는 90초입니다. 소켓 대기 설정만으로 DNS나 전체 작업의 경과 시간까지 제한할 수 없습니다.
+- [x] **구현** `d948989`, `b6b2937`, `ef2cfa2`에서 기존 CppToolkit `a3392056`의 Redis 타깃이 연결하는 redis++의 옵션을 적용했습니다. 별도 서브모듈 갱신 없이 빈 키와 통신 오류를 구별합니다. 잘못된 설정은 기동 시 거부합니다(`Main/Configurations.cpp:143`, `Main/TaskForgeWorker.cpp:312`·`:358`).
+- [x] **검증** 격리 Redis 정지 중 읽기·완료 쓰기와 신규 워커 기동이 유한 시간 내 실패했습니다. 처리 중 SIGTERM을 보내 원본이 유지됨을 확인했고 재개 후 종결·ACK를 대조했습니다. SIGTERM 처리 중 가시성이 만료돼 다른 워커가 원본을 받아도 같은 작업의 태스크 호출과 외부 기록은 각 1회였습니다. 시간 측정과 제한값은 [검증 결과](VERIFICATION.md), 자동 시험은 `Tests/worker_recovery_test.py:505`에 있습니다.
 
 ### T-020 입력 크기와 정수 표기 기준 통일
 
 `FR-JOB-01` · `FR-JOB-02` · `FR-WRK-04` · `FR-WRK-05` · `NFR-PORT-01` / ADR-18 / IT-31·32·38·39 / SPR-019
 
 - [x] **설계** [계약 A·B](API.md)에 본문 65,536바이트, 인자 64개, 파일 32개 및 파일명 UTF-8 255바이트 상한을 정했습니다. 출력 접미사를 고려해 `wordcount` 입력은 241바이트, `checksum`은 244바이트까지입니다. HTTP 입력은 정숫값인 JSON 숫자를 허용하고 큐에는 정수로 직렬화합니다.
-- [x] **구현** `7d55c7b`, `ef2cfa2`, `1987c11`, `0511dd2`에서 세 API와 직접 큐 메시지 검증에 각 계약의 한도를 적용했습니다. 형식과 크기는 `Interface/golang/internal/http/handlers/jobs.go:48`, `Interface/python/src/app/main.py:26`, `Interface/js/src/jobs/jobs.controller.ts:32`, `Main/MessageValidation.cpp:36`에서 확인합니다.
-- [x] **검증** ASCII·한글·이모지와 파일·인자 개수의 경계 전후, 청크 전송, 잘못된 인코딩 및 부분 저장 실패를 시험했습니다. `30`·`30.0`·`3e1`은 세 API 모두 큐에 정수 30을 넣었습니다. 소수·불리언·숫자 문자열을 거부하고 API별 FIFO 본문 5개씩을 대조했습니다(`Tests/dispatch_probe.py:161`, `Tests/worker_recovery_test.py:303`).
+- [x] **구현** `7d55c7b`, `ef2cfa2`, `1987c11`, `0511dd2`에서 세 API와 직접 큐 메시지 검증에 각 계약의 한도를 적용했습니다. 형식과 크기는 `Interface/golang/internal/http/handlers/jobs.go:48`, `Interface/python/src/app/main.py:26`, `Interface/js/src/jobs/jobs.controller.ts:32`, `Main/MessageValidation.cpp:50`에서 확인합니다.
+- [x] **검증** ASCII·한글·이모지와 파일·인자 개수의 경계 전후, 청크 전송, 잘못된 인코딩 및 부분 저장 실패를 시험했습니다. `30`·`30.0`·`3e1`은 세 API 모두 큐에 정수 30을 넣었습니다. 소수·불리언·숫자 문자열을 거부하고 API별 FIFO 본문 5개씩을 대조했습니다(`Tests/dispatch_probe.py:165`, `Tests/worker_recovery_test.py:337`).
 
 ### T-021 업로드 완료와 실행 요청 분리
 
 `FR-JOB-01` · `FR-JOB-02` · `FR-JOB-03` · `FR-QUE-01` · `FR-WRK-04` · `FR-WRK-07` · `NFR-REL-01` · `NFR-DEP-01` / ADR-19 / IT-03·04·15·40·41·42 / SPR-020
 
 - [x] **설계** 별도 완료 호출을 추가하지 않고 기존 202·PUT·조회 흐름을 유지했습니다. 워커가 입력을 확인한 다음 발행하므로 미완료 작업이 FIFO 그룹을 점유하지 않습니다. 입력 없는 요청은 API에서 바로 발행합니다.
-- [x] **구현** `349c9fe`, `b6b2937`, `ef2cfa2`에서 워커가 대기 항목을 선점하고 파일마다 S3 응답과 최종 수정 시각을 검사합니다. 입력이 만료된 경우 실패를 기록한 뒤 요청에 속한 키만 정리합니다. 일시적인 확인·삭제 실패는 다시 시도합니다(`Main/JobDispatcher.cpp:97`, `:148`, `:212`, `:246`).
-- [x] **검증** 각 API에서 A를 보류하고 같은 그룹의 B를 두 번 PUT해 B가 먼저 1회 완료됐습니다. A는 발행 복구 주기를 지나도 실행 재시도를 쓰지 않았습니다. 45초 후 부분 입력의 실패·정리와 기존 클라이언트 전환 및 롤백 18건을 확인했습니다. IT-15는 직접 발행된 메시지의 재시도 회귀입니다(`Tests/dispatch_probe.py:299`, [전환 순서](SAD.md#배포와-롤백)).
+- [x] **구현** `349c9fe`, `b6b2937`, `ef2cfa2`에서 워커가 대기 항목을 선점하고 파일마다 S3 응답과 최종 수정 시각을 검사합니다. 입력이 만료된 경우 실패를 기록한 뒤 요청에 속한 키만 정리합니다. 일시적인 확인·삭제 실패는 다시 시도합니다(`Main/JobDispatcher.cpp:117`, `:168`, `:267`, `:301`).
+- [x] **검증** 각 API에서 A를 보류하고 같은 그룹의 B를 두 번 PUT해 B가 먼저 1회 완료됐습니다. A는 발행 복구 주기를 지나도 실행 재시도를 쓰지 않았습니다. 45초 후 부분 입력의 실패·정리와 기존 클라이언트 전환 및 롤백 18건을 확인했습니다. IT-15는 직접 발행된 메시지의 재시도 회귀입니다(`Tests/dispatch_probe.py:313`, [전환 순서](SAD.md#배포와-롤백)).
 
 ### 그 밖의 검토 항목
 
@@ -110,12 +125,17 @@
 | SQS 생산자 신뢰 경계 강화 | 직접 메시지의 bucket/prefix/job_id가 REST 발급 규칙과 일치하는지까지는 검사하지 않음 | 신뢰 경계·호환 정책을 먼저 문서화 |
 | Python 잠금 파일·정적 타입 검사 | pyproject 의존성은 범위이며 lock/mypy 설정 없음 | 실행 환경·락 도구 결정, 규약 미충족을 완료로 표시하지 않음 |
 | 로그 제어문자 | 외부 문자열 로그 경로에 별도 검토 필요 | 실제 재현과 로그 정책 확인 후 판단 |
-| 장기 롱폴·대용량 S3·부하/복구 시험 | 현재 설정 범위를 넘는 시간·크기 상한은 검증되지 않음 | 부하 목표·리소스 예산 확정 |
+| 입력 파일 크기 상한 | 상한이 없어 큰 파일을 전송하는 동안 뒤 작업이 기다리고 로컬 디스크를 사용함. 초당 20MB로 제한한 회선에서 200MB 입력은 14.8초, 600MB 입력은 51.3초 동안 다음 작업을 늦춤 | 계약 B에 상한을 둘지 결정. 채택하면 워커의 입력 확인 단계에서 거부 |
+| 재수신 횟수 제한 | SQS 큐에 redrive 정책이 없어, 처리할 때마다 워커를 종료시키는 메시지는 제한 없이 재수신되고 같은 그룹의 뒤 작업을 막음 | 허용 횟수와 별도 DLQ 큐의 처리·알림 절차 결정 |
+| 하위 디렉터리 출력 | 결과 이름에 경로를 담을 수 없어 작업을 실패로 처리함 | 계약 C-1의 결과 이름에 경로를 허용할지 결정 |
+| 실행 중 멈춘 연결 | 본문 전송이 멈춘 연결을 Python API는 종료할 때만 닫고 JS API는 Node 기본값인 300초 뒤에 닫음 | 유휴 제한 시간 또는 앞단 프록시 도입 여부 결정 |
+| CppToolkit Logger | Linux에서 시작과 정상 종료 때 `log_root_path`의 `.log` 파일을 모두 삭제함. `write_file_log`가 0이어도 같고, 경로가 비어 있으면 실행파일이 있는 디렉터리가 대상임. 파일 로그를 켜면 `/`로 끝나지 않는 경로의 디렉터리 밖에 기록하고(`/app/logs` → `/app/logsTaskForgeWorker_<날짜>.log`), 디렉터리를 만들 수 없으면 프로세스가 중단됨 | CppToolkit 저장소에서 수정한 뒤 서브모듈 갱신. 그때까지 `log_root_path`에는 다른 프로그램의 로그가 없는 디렉터리를 지정 |
+| 장기 롱폴·부하/복구 시험 | 동시 조회는 300건, 파일은 자동 시험 128MiB와 수동 시험 600MB까지 확인. 더 큰 부하와 장시간 운영은 검증되지 않음 | 부하 목표·리소스 예산 확정 |
 | SaaS 콘솔·인증·과금·추적 백엔드 | 현행 실행 서비스의 컨셉을 확장함 | [NEXTJS_SAAS_TASK_LIST](NEXTJS_SAAS_TASK_LIST.md) 별도 검토 |
 
 ## 4. 완료 판정
 
-T-001–011은 기존 기준선, T-012–016은 다섯 차례의 오류 재현과 시정에서 완료했습니다. T-017–021은 [요구사항](SRS.md)·[설계](SAD.md)·[계약](API.md)과 구현·시험을 동기화했습니다. [STP](STP.md)의 논리 시험 53개와 [RTM](RTM.md)의 정·역방향 연결, 언어별 검사, Compose E2E 및 격리 복구·발행 시험으로 확인했습니다. 환경별 결과·경고·미실행 범위는 [검증 보고서](VERIFICATION.md)에, 원격 실행 이력은 [PR #6](https://github.com/ngee044/yirang-taskforge/pull/6/checks)에 있습니다.
+T-001–011은 기존 기준선, T-012–016은 다섯 차례의 오류 재현과 시정에서 완료했습니다. T-017–021은 [요구사항](SRS.md)·[설계](SAD.md)·[계약](API.md)과 구현·시험을 동기화했습니다. T-022–027은 정상 경로 밖의 조건에서 재현한 결함 46건의 시정입니다. [STP](STP.md)의 논리 시험 79개와 [RTM](RTM.md)의 정·역방향 연결, 언어별 검사, Compose E2E 및 격리 복구·발행·전송 시험으로 확인했습니다. 환경별 결과·경고·미실행 범위는 [검증 보고서](VERIFICATION.md)에, 원격 실행 이력은 [PR #6](https://github.com/ngee044/yirang-taskforge/pull/6/checks)과 [PR #7](https://github.com/ngee044/yirang-taskforge/pull/7/checks)에 있습니다.
 
 ## 변경 이력
 
@@ -126,3 +146,4 @@ T-001–011은 기존 기준선, T-012–016은 다섯 차례의 오류 재현�
 | 1.2.0 | 2026-12-23 | T-012–016의 시정·검증 결과 및 미결 설계 이슈 5건 연결 |
 | 1.3.0 | 2026-12-23 | 설계 이슈 5건을 T-017–021의 설계·구현·검증 계획으로 구체화하고 우선순위·선행 결정·완료 기준을 추가 |
 | 1.4.0 | 2026-12-23 | T-017–021의 설계·구현·검증을 완료하고 PR, 시정 기록 및 시험에 연결 |
+| 1.5.0 | 2026-12-24 | 장애·경계·동시성 시험에서 재현한 결함 46건을 T-022–027로 완료하고 후속 검토 항목 갱신 |
