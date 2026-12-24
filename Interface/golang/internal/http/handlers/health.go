@@ -39,16 +39,27 @@ func (h *HealthHandler) Readiness(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 3*time.Second)
 	defer cancel()
 
+	// A stalled dependency must not use up the time left for the others.
+	type outcome struct {
+		name string
+		err  error
+	}
+	outcomes := make(chan outcome, len(h.probes))
+	for name, probe := range h.probes {
+		go func() { outcomes <- outcome{name, probe.Ping(ctx)} }()
+	}
+
 	checks := make(map[string]string, len(h.probes))
 	ready := true
-	for name, probe := range h.probes {
-		if err := probe.Ping(ctx); err != nil {
-			slog.Warn("readiness check failed", "dependency", name, "error", err)
-			checks[name] = "unavailable"
+	for range h.probes {
+		result := <-outcomes
+		if result.err != nil {
+			slog.Warn("readiness check failed", "dependency", result.name, "error", result.err)
+			checks[result.name] = "unavailable"
 			ready = false
 			continue
 		}
-		checks[name] = "ok"
+		checks[result.name] = "ok"
 	}
 
 	status := http.StatusOK
