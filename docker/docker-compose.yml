@@ -108,6 +108,10 @@ services:
     image: taskforge-api-python:latest
     container_name: taskforge-api-python
     restart: unless-stopped
+    # Docker 29부터 기본 제한은 1024개다. Go·Node와 달리 Python은 이 값을 스스로 올리지 않아,
+    # 유휴 연결이 그만큼 쌓이면 새 요청을 받지 못한다
+    ulimits:
+      nofile: 65536
     environment:
       - AWS_REGION=us-east-1
       - AWS_ENDPOINT_URL=http://localstack:4566
