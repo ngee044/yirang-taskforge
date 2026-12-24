@@ -142,7 +142,10 @@ export class JobsService {
     };
 
     const result = { job_id: jobId, upload_urls: uploadUrls };
-    const body = JSON.stringify(message);
+    // SQS는 본문에 U+FFFE·U+FFFF를 허용하지 않으므로 JSON 이스케이프로 전달한다
+    const body = JSON.stringify(message)
+      .replaceAll('\ufffe', '\\ufffe')
+      .replaceAll('\uffff', '\\uffff');
     const minTtl = PUBLICATION_WINDOW_SEC + 60 + (downloads.length ? this.presignTtlSec : 0);
     const job: Admission = {
       jobId,

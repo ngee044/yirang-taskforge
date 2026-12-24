@@ -12,8 +12,10 @@ from contextlib import suppress
 from pathlib import Path
 
 
-def docker(*arguments: str) -> str:
-    return subprocess.check_output(["docker", *arguments], text=True, stderr=subprocess.STDOUT, timeout=40).strip()
+def docker(*arguments: str, stdin: str | None = None) -> str:
+    return subprocess.check_output(
+        ["docker", *arguments], input=stdin, text=True, stderr=subprocess.STDOUT, timeout=60
+    ).strip()
 
 
 def wait_for(check: Callable[[], bool], description: str) -> None:
@@ -108,6 +110,23 @@ def main() -> None:
             encoding="utf-8",
         )
         broken_output.chmod(0o755)
+        tasks = {
+            "binary": 'printf "caf\\351\\n"',
+            "exit": "echo detail; exit 7",
+            "killed": "kill -SEGV $$",
+            "badname": 'echo x > "$2/$(printf "r\\351.txt")"',
+            "loop": 'ln -s loop "$2/loop"',
+            "dangling": 'ln -s missing.txt "$2/gone.txt"',
+            "escape": 'ln -s /app/config/task_forge_worker_configurations.json "$2/leak.json"',
+            "nested": 'mkdir "$2/sub"; echo x > "$2/sub/c.txt"; chmod 555 "$2/sub"',
+            "links": 'cd "$2"; echo x > a.txt; ln -s a.txt b.txt; mkdir "empty\nline"',
+            "leave": "sleep 300 &",
+            "flaky": 'if [ -e /app/dlq/flaky ]; then printf %s "$3"; else touch /app/dlq/flaky; echo first; exit 5; fi',
+        }
+        for name, body in tasks.items():
+            script = path / f"{name}.sh"
+            script.write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
+            script.chmod(0o755)
         configuration = {
             "redis_host": redis_name,
             "redis_port": 6379,
@@ -126,17 +145,28 @@ def main() -> None:
                 {"name": "success", "executable": "/bin/true", "description": "test"},
                 {"name": "incomplete", "executable": "/app/config/incomplete.sh", "description": "test"},
                 {"name": "count", "executable": "/app/config/count.sh", "description": "test"},
+                *({"name": name, "executable": f"/app/config/{name}.sh", "description": "test"} for name in tasks),
             ],
             "write_file_log": 0,
             "write_console_log": 4,
             "write_interval": 10,
             "dlq_path": "/app/dlq",
+            "dlq_backlog_alert_count": 3,
         }
         config_path = path / "task_forge_worker_configurations.json"
         config_path.write_text(json.dumps(configuration), encoding="utf-8")
         config_path.chmod(0o644)
+        no_queue = path / "no-queue"
+        no_queue.mkdir()
+        no_queue.chmod(0o755)
+        no_queue_config = no_queue / config_path.name
+        no_queue_config.write_text(
+            json.dumps(configuration | {"sqs_request_queue_url": queue_url.replace(queue_name, "missing.fifo")}),
+            encoding="utf-8",
+        )
+        no_queue_config.chmod(0o644)
 
-        def start_worker(name: str) -> None:
+        def start_worker(name: str, config: Path = path) -> None:
             docker(
                 "run",
                 "-d",
@@ -147,7 +177,7 @@ def main() -> None:
                 "--tmpfs",
                 "/tmp:rw,size=1m,mode=1777",
                 "-v",
-                f"{path}:/app/config:ro",
+                f"{config}:/app/config:ro",
                 "-v",
                 f"{evidence}:/app/dlq",
                 "taskforge-worker:latest",
@@ -256,6 +286,12 @@ def main() -> None:
             docker("exec", worker_name, "test", "!", "-e", dlq_entry)
             print("PASS: schema failures preserve terminal jobs and catalog; new failures clear the DLQ")
 
+            # 다른 워커가 재시도를 끝낸 작업의 기록은 백로그가 아닙니다.
+            waiting = str(uuid.uuid4())
+            redis("SET", waiting, '{"status":"queued"}')
+            entries = [f"{configuration['dlq_path']}/{job}.json" for job in (success_job, write_job, waiting)]
+            docker("exec", worker_name, "touch", *entries)
+
             # 격리 워커의 /tmp만 1 MiB로 제한해 생성 실패와 쓰기 도중 공간 부족을 구분합니다.
             for name, size, expected in (
                 ("empty.txt", 0, "done"),
@@ -266,13 +302,10 @@ def main() -> None:
                 key = f"jobs/{file_job}/inputs/{name}"
                 uri = f"s3://{bucket}/{key}"
                 try:
-                    subprocess.run(
-                        ["docker", "exec", "-i", localstack, "awslocal", "s3", "cp", "-", uri],
-                        input=bytes(size),
-                        timeout=40,
-                        check=True,
-                    )
+                    docker("exec", "-i", localstack, "awslocal", "s3", "cp", "-", uri, stdin="\0" * size)
                     inputs = [{"bucket": bucket, "key": key, "method": "GET"}]
+                    # 이전 시도의 실행 결과가 실행하지 않은 시도의 상태에 남으면 안 됩니다.
+                    redis("SET", file_job, '{"status":"queued","exit_code":9,"stdout_tail":"old"}')
                     if size:
                         first = f"jobs/{file_job}/inputs/first.txt"
                         docker(
@@ -292,6 +325,7 @@ def main() -> None:
                     result = document(file_job)
                     assert result["status"] == expected, result
                     if expected == "failed":
+                        assert "exit_code" not in result and "stdout_tail" not in result
                         if len(name) > 255:
                             assert "retry_count" not in result and "255 bytes" in str(result["failure_reason"])
                         else:
@@ -322,6 +356,72 @@ def main() -> None:
             )
             assert not json.loads(found).get("Contents")
             print("PASS: a failed output upload publishes neither a completion receipt nor result URLs")
+
+            binary = str(uuid.uuid4())
+            for _ in range(2):
+                send(binary, "binary")
+            wait_for(lambda: document(binary).get("status") == "done" and queue_size() == 0, "binary stdout")
+            assert document(binary)["stdout_tail"] == "caf\ufffd\n"
+            assert docker("logs", worker_name).count(f"job [{binary}] done:") == 1
+            print("PASS: stdout that is not UTF-8 keeps the status readable and survives redelivery")
+
+            for task_name, exit_code, reason in (
+                ("exit", 7, "exited with code 7: detail"),
+                ("killed", 139, "exited with code 139"),
+                ("badname", 0, "file name is not valid UTF-8"),
+                ("loop", 0, "cannot upload output [loop]"),
+                ("dangling", 0, "cannot upload output [gone.txt]"),
+                ("escape", 0, "leads outside the job directory"),
+                ("nested", 0, "cannot upload output [sub]"),
+            ):
+                job = str(uuid.uuid4())
+                send(job, task_name, dlq_try_count=3)
+                wait_for(lambda job=job: document(job).get("status") == "failed" and queue_size() == 0, task_name)
+                result = document(job)
+                assert result["exit_code"] == exit_code and reason in result["failure_reason"], result
+                assert result["stdout_tail"] == ("detail\n" if task_name == "exit" else "")
+            linked = str(uuid.uuid4())
+            send(linked, "links")
+            wait_for(lambda: document(linked).get("status") == "done" and queue_size() == 0, "links inside the job")
+            assert {file["filename"] for file in document(linked)["result_download_url"]} == {"a.txt", "b.txt"}
+            assert rf'job [{linked}] output ["empty\nline"] skipped' in docker("logs", worker_name)
+            leftovers = docker("exec", worker_name, "find", "/tmp", "-maxdepth", "1", "-name", "taskforge-*")
+            assert not leftovers, leftovers
+            print("PASS: exit codes, signals and unusable output files end in failed with a reason")
+
+            for receipt in (
+                '{"job_id":',
+                '{"job_id":"other","task_name":"success","output_prefix":"x","stdout_tail":"","outputs":[]}',
+            ):
+                job = str(uuid.uuid4())
+                uri = f"s3://{bucket}/taskforge/receipts/{job}.json"
+                docker("exec", "-i", localstack, "awslocal", "s3", "cp", "-", uri, stdin=receipt)
+                send(job, "success")
+                wait_for(lambda job=job: document(job).get("status") == "failed" and queue_size() == 0, "bad receipt")
+                assert "completion receipt" in document(job)["failure_reason"]
+            print("PASS: a damaged or foreign completion receipt fails one job without blocking the queue")
+
+            find = ("exec", worker_name, "find", configuration["dlq_path"], "-name", "*.json")
+            wait_for(lambda: docker(*find) == entries[-1], "finished jobs leave the retry backlog")
+            docker("exec", worker_name, "rm", entries[-1])
+            print("PASS: the retry backlog keeps only jobs that are still waiting")
+
+            retried = str(uuid.uuid4())
+            send(retried, "flaky", task={"name": "flaky", "arguments": ["\ufffe\uffff"]})
+            wait_for(lambda: document(retried).get("status") == "done" and queue_size() == 0, "retry after a failure")
+            result = document(retried)
+            assert (result["retry_count"], result["exit_code"], result["stdout_tail"]) == (1, 0, "\ufffe\uffff")
+            left = str(uuid.uuid4())
+            send(left, "leave")
+            wait_for(lambda: document(left).get("status") == "done" and queue_size() == 0, "background process")
+            wait_for(lambda: "sleep" not in docker("exec", worker_name, "ps", "-eo", "comm="), "process cleanup")
+            print("PASS: retries keep every argument; background processes leave no survivor or zombie")
+
+            start_worker(peer, no_queue)
+            wait_for(lambda: "cannot check request queue" in docker("logs", peer), "unreachable queue warning")
+            stop_worker(peer)
+            docker("rm", peer)
+            print("PASS: an unreachable request queue is reported in the worker log")
 
             for raw in ("not-json", '{"trace":"keep"}'):
                 incomplete = str(uuid.uuid4())
@@ -434,7 +534,7 @@ def main() -> None:
         finally:
             for name in (peer, worker_name, redis_name):
                 subprocess.run(
-                    ["docker", "rm", "-f", name],
+                    ["docker", "rm", "-f", "-v", name],
                     capture_output=True,
                     timeout=40,
                     check=False,

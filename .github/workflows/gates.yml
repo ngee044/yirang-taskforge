@@ -90,6 +90,8 @@ jobs:
         run: python3 Tests/worker_recovery_test.py
       - name: API admission, upload readiness and queue recovery
         run: python3 Tests/dispatch_test.py
+      - name: S3 transfer limits, stalls and shutdown
+        run: python3 Tests/transfer_test.py
       - name: worker logs on failure
         if: failure()
         run: docker compose -f docker/docker-compose.yml logs --tail 200

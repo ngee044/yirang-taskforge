@@ -2,6 +2,7 @@ find_package(Boost CONFIG REQUIRED COMPONENTS json filesystem system process)
 
 add_executable(TaskForgeCoreTests
     CoreTests.cpp
+    ../Main/JsonText.cpp
     ../Main/MessageValidation.cpp
     ../Main/TaskDLQ.cpp
     ../Main/TaskExecutor.cpp
@@ -9,7 +10,7 @@ add_executable(TaskForgeCoreTests
 target_include_directories(TaskForgeCoreTests PRIVATE ../Main)
 target_link_libraries(TaskForgeCoreTests PRIVATE Utilities Boost::json Boost::filesystem Boost::system Boost::process)
 
-foreach(test_name IN ITEMS validation dlq executor)
+foreach(test_name IN ITEMS validation json_text dlq executor)
     add_test(NAME ${test_name} COMMAND TaskForgeCoreTests ${test_name})
     set_tests_properties(${test_name} PROPERTIES TIMEOUT 20)
 endforeach()

@@ -11,6 +11,7 @@ set(HEADER_FILES
 	Configurations.h
 	JobDispatcher.h
 	JobState.h
+	JsonText.h
 	MessageValidation.h
 	StorageKeys.h
 	TaskDLQ.h
@@ -23,6 +24,7 @@ set(SOURCE_FILES
 	Configurations.cpp
 	JobDispatcher.cpp
 	JobState.cpp
+	JsonText.cpp
 	MessageValidation.cpp
 	TaskDLQ.cpp
 	TaskExecutor.cpp

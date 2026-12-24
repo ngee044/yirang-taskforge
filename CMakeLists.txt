@@ -28,6 +28,11 @@ set(BUILD_RABBIT_MQ_LIB OFF CACHE BOOL "Build rabbitmq library")
 set(BUILD_KAFKA_LIB OFF CACHE BOOL "Build kafka library")
 set(BUILD_SAMPLES OFF CACHE BOOL "Build samples")
 
+# CppToolkit 일부 소스가 <cstring>을 포함하지 않아 GCC 13에서 memset·memcpy 선언을 찾지 못합니다.
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    string(APPEND CMAKE_CXX_FLAGS " -include cstring")
+endif()
+
 add_subdirectory(.CppToolkit)
 add_subdirectory(Main)
 

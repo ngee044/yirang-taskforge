@@ -67,7 +67,7 @@ func confirmedRejection(err error) bool {
 		"RequestTimeout", "RequestTimeoutException", "InternalError",
 		"RequestThrottled", "RequestThrottledException", "Throttling",
 		"ThrottlingException", "ThrottledException", "TooManyRequestsException",
-		"KmsThrottled", "RequestLimitExceeded", "SlowDown":
+		"KmsThrottled", "KMS.ThrottlingException", "RequestLimitExceeded", "SlowDown":
 		return false
 	}
 	return true

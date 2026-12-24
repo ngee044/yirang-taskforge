@@ -3,12 +3,12 @@
 | 항목 | 내용 |
 |---|---|
 | 문서 ID | YTF-CONV-001 |
-| 버전 | 1.2.2 |
+| 버전 | 1.2.3 |
 | 기준 표준 | C++23, 프로젝트 코드 규약 |
 | 작성일 | 2026-11-07 (현행화 판) |
-| 최종 수정일 | 2026-12-23 |
+| 최종 수정일 | 2026-12-25 |
 | 상태 | Active — 사용자 승인 여부를 뜻하지 않음 |
-| 대상 커밋 | `9912846` |
+| 대상 커밋 | `0847c9d` |
 
 > 본 문서는 **CppToolkit 및 그 소비 애플리케이션에 실제로 적용된 관례를 추출·일반화한 규약**으로, yirang-taskforge의 `Main`(TaskForgeWorker)에 적용합니다. (`basic-ai-agent-guideline/cpp_guideline`에서 도입) 규약 자체(C++23, `.clang-format` 설정, 후행 반환 타입, `std::expected` 오류 규약과 외부 API 반환형, `#pragma once`, 명명 규칙 등)는 보편 규칙이므로 그대로 유지합니다. 새 코드는 본 문서를 따르고, 기존 코드를 수정할 때는 주변 코드의 스타일에 맞춥니다. 신규 규칙 제안은 PR 논의를 통해 본 문서를 갱신한 뒤 적용합니다.
 
@@ -25,7 +25,7 @@
 
 ## 2. 파일 및 디렉터리 구성 (File / Directory Layout)
 
-- 모듈은 책임별 디렉터리와 CMake 타깃으로 분리합니다. 이 프로젝트의 `Main/`은 `TaskForgeWorker` 실행 타깃이며(`Main/CMakeLists.txt:33`), CppToolkit 재사용 모듈은 라이브러리 타깃입니다. 실행 프로그램을 형식상 라이브러리로 바꾸지 않습니다.
+- 모듈은 책임별 디렉터리와 CMake 타깃으로 분리합니다. 이 프로젝트의 `Main/`은 `TaskForgeWorker` 실행 타깃이며(`Main/CMakeLists.txt:35`), CppToolkit 재사용 모듈은 라이브러리 타깃입니다. 실행 프로그램을 형식상 라이브러리로 바꾸지 않습니다.
 - **한 클래스 = 한 쌍의 파일** (`ClassName.h` + `ClassName.cpp`). 선언과 정의를 분리합니다.
 - 파일명은 클래스명과 동일한 **PascalCase**로 합니다: `ThreadPool.h`, `NetworkSession.cpp`, `LogTypes.h`.
 - 순수 enum/상수/타입 정의 전용 헤더는 접미사로 의도를 드러냅니다: `LogTypes.h`, `DataModes.h`, `NetworkConstexpr.h`, `Protocol.h`, `JobPriorities.h`.
@@ -288,7 +288,7 @@ public:
 - **잡 본문에서 같은 풀의 `start()`/`stop()`/`remove_workers()` 호출을 금지합니다.** 다른 스레드의 `stop()`이 `lifecycle_mutex_`를 보유한 채 해당 잡을 join하면, 잡의 라이프사이클 호출이 뮤텍스를 기다려 교착할 수 있습니다. 자기 워커에 대한 stop/remove에는 self-join 위험도 있습니다. `start()`는 경합이 없으면 `already started`를 반환하며 join하지 않습니다. 호출 금지 규약과 실제 교착 조건을 구분합니다.
 - 위 동작은 이 프로젝트가 고정한 CppToolkit 체크아웃 기준입니다. 다른 세대의 stop/push에도 같은 잠금 순서가 있다고 추정하지 말고 헤더·구현을 다시 확인합니다.
 
-현재 앱은 (A) 패턴을 사용합니다. `Main/TaskForgeWorker.h:37–39`의 protected `dlq_backlog_monitor`와 `dispatch_pending`은 동시에 상주하므로 풀에 LongTerm 스레드 총 두 개를 둡니다(`Main/TaskForgeWorker.cpp:246–252`). 잡 제목과 메서드의 일치(`:435–442`), 조건 변수 대기(`:459`, `:475`), 종료 플래그·통지·합류 순서(`:212–235`)를 함께 확인합니다. 자기 재등록 패턴은 사용하지 않습니다.
+현재 앱은 (A) 패턴을 사용합니다. `Main/TaskForgeWorker.h:37–39`의 protected `dispatch_pending`과 `monitor_queues`는 동시에 상주하므로 풀에 LongTerm 스레드 총 두 개를 둡니다(`Main/TaskForgeWorker.cpp:347–353`). 잡 제목과 메서드의 일치(`:562–569`), 조건 변수 대기(`:586`, `:629`), 종료 플래그·통지·합류 순서(`:312–335`)를 함께 확인합니다. 자기 재등록 패턴은 사용하지 않습니다.
 
 ### 11.2 ThreadPool API 확정 사실 (CppToolkit)
 
@@ -385,7 +385,7 @@ CppToolkit 기반 프로젝트에서 신규/AI 개발자가 거의 항상 처음
 [아키텍처 적용 프로파일](../architecture/MSA_ARCHITECTURE.md)과 [API](../API.md)를 따릅니다. 다른 서비스의 내부 헤더를 직접 링크하지 않고 계약으로 연결합니다. 현재 브로커는 AWS SQS FIFO이며 RabbitMQ/Kafka를 도입했다고 가정하지 않습니다.
 
 - 메시지 중복 배달을 고려하고 idempotency와 재시도 상한을 검증합니다. FIFO dedup만으로 exactly-once를 주장하지 않습니다.
-- 모든 원격 호출에 timeout을 두어야 합니다. 워커는 redis++ 연결·소켓·풀 대기에 제한을 적용하고 AWS 요청 시간과 SQS 롱폴 허용 시간을 구분합니다(`Main/TaskForgeWorker.cpp:257`, `:342`, `:390`). 호출별 한계는 [T-019](../task_list.md#t-019-워커-redis-시간-제한과-종료-예산)에서 확인합니다.
+- 모든 원격 호출에 timeout을 두어야 합니다. 워커는 redis++ 연결·소켓·풀 대기에 제한을 적용하고 AWS 요청 시간과 SQS 롱폴 허용 시간을 구분합니다(`Main/TaskForgeWorker.cpp:358`, `:443`, `:501`). 호출별 한계는 [T-019](../task_list.md#t-019-워커-redis-시간-제한과-종료-예산)에서 확인합니다.
 - 진행 중 처리를 drain한 뒤 의존성·스레드·Logger를 종료합니다. 시그널 핸들러에서는 Logger·mutex·객체 해제를 호출하지 않습니다.
 - 오류를 성공 반환으로 바꾸어 ACK하거나 상태 쓰기 실패를 숨기지 않습니다. expected의 성공/실패 의미를 소비자 API에서 확인합니다.
 - 새 trace/correlation envelope, heartbeat, circuit breaker는 현재 계약에 없습니다. 필요하면 요구·계약을 먼저 확정하며 구현된 기능처럼 기재하지 않습니다.
@@ -497,3 +497,4 @@ namespace TaskForge
 | 1.2.0 | 2026-11-07 | 공통 원본 §11.1/11.2·부록B를 체크아웃 API로 검증해 전파, 상주 잡 종료·리뷰 기준 강화 |
 | 1.2.1 | 2026-12-23 | 상주 작업 예시와 ThreadPool 구현 근거의 행 번호 정정 |
 | 1.2.2 | 2026-12-23 | 발행 대기와 DLQ 상주 잡, Redis·AWS 시간 제한의 구현 근거 갱신 |
+| 1.2.3 | 2026-12-25 | 상주 작업 이름과 구현 근거의 행 번호 갱신 |

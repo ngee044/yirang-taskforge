@@ -3,16 +3,16 @@
 | 항목 | 내용 |
 |---|---|
 | 문서 ID | YTF-CONV-PY-001 |
-| 버전 | 1.2.1 |
+| 버전 | 1.2.2 |
 | 기준 표준 | 프로젝트 코드 규약; 체크아웃 설정·API 확인 |
 | 작성일 | 2026-11-07 (현행화 판) |
-| 최종 수정일 | 2026-12-23 |
+| 최종 수정일 | 2026-12-25 |
 | 상태 | Active — 사용자 승인 여부를 뜻하지 않음 |
-| 대상 커밋 | `9912846` |
+| 대상 커밋 | `0847c9d` |
 
 ## 현재 적용 상태
 
-대상은 `Interface/python/src/app`과 `tests`입니다. `pyproject.toml:5` 최소 Python 3.11, Docker/CI는 3.12입니다. 현재 도구는 pip 기반 설치·ruff·pytest이며 CI는 lint·format·pytest를 실행합니다. 워커 복구 및 발행 계약을 확인하는 `Tests/*.py`도 Interface/python 작업 디렉터리에서 같은 Ruff 설정으로 검사합니다. mypy strict·lockfile·uv/poetry·pre-commit·취약점 검사 규약은 미도입으로 남아 있으며 검사 통과로 간주하지 않습니다. ruff 실제 line-length는 120, select에는 ASYNC가 없습니다. 아래 도입 예시 설정과 실물을 구분합니다. SQLAlchemy/Alembic·gRPC·OpenTelemetry 예시는 해당 기술을 채택할 때만 적용합니다.
+대상은 `Interface/python/src/app`과 `tests`입니다. `pyproject.toml:5` 최소 Python 3.11, Docker/CI는 3.12입니다. 현재 도구는 pip 기반 설치·ruff·pytest이며 CI는 lint·format·pytest를 실행합니다. 워커 복구·발행 계약·파일 전송을 확인하는 `Tests/*.py`도 Interface/python 작업 디렉터리에서 같은 Ruff 설정으로 검사합니다. mypy strict·lockfile·uv/poetry·pre-commit·취약점 검사 규약은 미도입으로 남아 있으며 검사 통과로 간주하지 않습니다. ruff 실제 line-length는 120, select에는 ASYNC가 없습니다. 아래 도입 예시 설정과 실물을 구분합니다. SQLAlchemy/Alembic·gRPC·OpenTelemetry 예시는 해당 기술을 채택할 때만 적용합니다.
 
 Python 3.11+ 기반 REST API 프로젝트의 코드 일관성·타입 안정성·유지보수성을 확보하기 위한 규약입니다. FastAPI + Pydantic v2를 기준으로 하며, 이 저장소의 Python API에 적용합니다.
 
@@ -87,7 +87,7 @@ Interface/python/
 │   ├── schemas/jobs.py
 │   ├── services/job_service.py
 │   └── repositories/        # Redis/S3/SQS
-└── tests/                  # test_job_service.py, test_health.py
+└── tests/                  # test_job_service.py, test_health.py, test_redis_repo.py, test_s3_repo.py
 ```
 
 src 레이아웃을 유지하고 모듈 단일 책임·순환 import 금지·계층별 명시 타입 변환을 지킵니다. 현재 SQL ORM/db/migrations 계층은 없습니다. lockfile·pre-commit은 미도입 상태이며 존재하는 파일로 나열하지 않습니다.
@@ -595,3 +595,4 @@ PR 전 아래 항목을 확인합니다.
 | 1.1.0 | 2026-11-07 | 기존 언어 규칙 유지, 실제 구조·도구 상태·미도입 요구 구분 및 잘못된 경로/API 정정 |
 | 1.2.0 | 2026-11-07 | CI format·health 회귀·공용 복구 스크립트의 Python 규약 검사 범위 반영 |
 | 1.2.1 | 2026-12-23 | Ruff 범위를 격리 복구 및 발행 검사 전체로 갱신 |
+| 1.2.2 | 2026-12-25 | Ruff 검사 대상에 파일 전송 시험 추가 |

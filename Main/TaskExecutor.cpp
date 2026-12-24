@@ -7,22 +7,24 @@
 #include <boost/process/v2/environment.hpp>
 #include <boost/process/v2/process.hpp>
 #include <boost/process/v2/stdio.hpp>
+#include <boost/system/system_error.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <cerrno>
 #include <csignal>
 #include <cstdio>
 #include <format>
-#include <fstream>
 #include <system_error>
 
+#include <sys/wait.h>
 #include <unistd.h>
 
 using namespace Utilities;
 
 namespace
 {
-	constexpr size_t stdout_tail_bytes = 2048;
+	constexpr long stdout_tail_bytes = 2048;
 
 	struct TaskProcessGroup
 	{
@@ -80,15 +82,17 @@ auto TaskExecutor::execute(const TaskDefinition& task,
 	std::error_code error_code;
 	if (!std::filesystem::exists(executable_path, error_code) || !std::filesystem::is_regular_file(executable_path, error_code))
 	{
-		return std::unexpected(std::format("task executable not found: {}", executable_path.string()));
+		// 실행 경로는 카탈로그와 마찬가지로 조회 응답에 공개하지 않습니다(NFR-SEC-03).
+		Logger::handle().write(LogTypes::Error, std::format("task executable not found [{}]: {}", task.name, executable_path.string()));
+		return std::unexpected(std::format("task [{}] executable not found", task.name));
 	}
 
 	auto effective_timeout = timeout_sec > 0 && timeout_sec < default_timeout_sec_ ? timeout_sec : default_timeout_sec_;
 
-	std::FILE* stdout_file = std::fopen(stdout_path.string().c_str(), "w");
+	std::FILE* stdout_file = std::fopen(stdout_path.string().c_str(), "w+");
 	if (stdout_file == nullptr)
 	{
-		return std::unexpected(std::format("cannot open stdout capture file: {}", stdout_path.string()));
+		return std::unexpected("cannot open stdout capture file");
 	}
 
 	std::vector<std::string> process_arguments;
@@ -119,6 +123,7 @@ auto TaskExecutor::execute(const TaskDefinition& task,
 											boost::process::v2::process_stdio{ nullptr, stdout_file, stdout_file }, bp::process_environment(environment),
 											TaskProcessGroup{});
 
+		const auto group = process.id();
 		boost::asio::steady_timer timeout_timer(io_context);
 		timeout_timer.expires_after(std::chrono::seconds(effective_timeout));
 		timeout_timer.async_wait(
@@ -131,7 +136,7 @@ auto TaskExecutor::execute(const TaskDefinition& task,
 
 				result.timed_out = true;
 
-				if (::kill(-process.id(), SIGKILL) == -1 && errno != ESRCH)
+				if (::kill(-group, SIGKILL) == -1 && errno != ESRCH)
 				{
 					Logger::handle().write(LogTypes::Warning,
 										   std::format("cannot terminate task group [{}]: {}", task.name, std::error_code(errno, std::generic_category()).message()));
@@ -153,7 +158,19 @@ auto TaskExecutor::execute(const TaskDefinition& task,
 
 		io_context.run();
 
-		result.exit_code = process.exit_code();
+		// 태스크가 끝난 뒤에도 남은 자손이 결과 파일을 바꾸거나 자원을 계속 쓰지 못하게 합니다.
+		::kill(-group, SIGKILL);
+
+		// 신호로 끝난 태스크를 같은 값의 종료 코드와 구분하도록 셸 관례(128 + 신호 번호)를 따릅니다.
+		const auto status = process.native_exit_code();
+		result.exit_code = WIFSIGNALED(status) ? 128 + WTERMSIG(status) : process.exit_code();
+	}
+	catch (const boost::system::system_error& error)
+	{
+		std::fclose(stdout_file);
+
+		// what()에는 빌드 환경의 소스 경로가 포함됩니다.
+		return std::unexpected(std::format("cannot execute task [{}]: {}", task.name, error.code().message()));
 	}
 	catch (const std::exception& exception)
 	{
@@ -162,13 +179,13 @@ auto TaskExecutor::execute(const TaskDefinition& task,
 		return std::unexpected(std::format("cannot execute task [{}]: {}", task.name, exception.what()));
 	}
 
+	// 태스크가 경로를 링크나 FIFO로 바꿔도 다른 파일을 공개하거나 멈추지 않도록 열어 둔 파일에서 읽습니다.
+	result.stdout_tail = read_stdout_tail(stdout_file);
 	std::fclose(stdout_file);
-
-	result.stdout_tail = read_stdout_tail(stdout_path);
 
 	if (result.timed_out)
 	{
-		return std::unexpected(std::format("task [{}] timed out after {} seconds", task.name, effective_timeout));
+		return std::unexpected(std::format("task [{}] timed out after {} seconds: {}", task.name, effective_timeout, result.stdout_tail));
 	}
 
 	return result;
@@ -185,22 +202,23 @@ auto TaskExecutor::resolve_executable(const std::string& executable) const -> st
 	return std::filesystem::path(root_path_) / path;
 }
 
-auto TaskExecutor::read_stdout_tail(const std::filesystem::path& stdout_path) const -> std::string
+auto TaskExecutor::read_stdout_tail(std::FILE* stdout_file) const -> std::string
 {
-	std::ifstream input(stdout_path, std::ios::in | std::ios::binary);
-	if (!input.is_open())
+	std::string tail;
+	if (std::fseek(stdout_file, 0, SEEK_END) != 0)
 	{
-		return "";
+		return tail;
 	}
 
-	input.seekg(0, std::ios::end);
-	auto file_size = (size_t)input.tellg();
+	const auto file_size = std::ftell(stdout_file);
+	const auto read_size = std::min(file_size, stdout_tail_bytes);
+	if (read_size <= 0 || std::fseek(stdout_file, file_size - read_size, SEEK_SET) != 0)
+	{
+		return tail;
+	}
 
-	size_t read_size = (file_size > stdout_tail_bytes) ? stdout_tail_bytes : file_size;
-	input.seekg((std::streamoff)(file_size - read_size), std::ios::beg);
-
-	std::string tail(read_size, '\0');
-	input.read(tail.data(), (std::streamsize)read_size);
+	tail.resize((size_t)read_size);
+	tail.resize(std::fread(tail.data(), 1, tail.size(), stdout_file));
 
 	// 바이트 단위 절단은 멀티바이트 문자를 쪼개 invalid UTF-8을 만든다. 그 값이 상태 문서에
 	// 실리면 JSON을 UTF-8로 디코딩하는 클라이언트(Python 인터페이스)가 조회 시 실패한다.

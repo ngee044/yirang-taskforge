@@ -205,6 +205,26 @@ func TestCreateJobQueueFailure(t *testing.T) {
 	}
 }
 
+func TestQueueMessageAcceptsEveryValidArgument(t *testing.T) {
+	queue := &fakeQueue{}
+	svc := newService(&fakeS3{}, queue, newFakeStore())
+	arguments := []string{strings.Repeat("<&>", 20000), "a\ufffe\uffffb"}
+	if _, err := svc.CreateJob(context.Background(), CreateJobInput{TaskName: "wordcount", Arguments: arguments}); err != nil {
+		t.Fatalf("CreateJob: %v", err)
+	}
+	body := queue.bodies[0]
+	// The SQS message size limit used to be 256 KiB, and existing queues keep that value.
+	if len(body) > 64*1024 || strings.ContainsAny(body, "\ufffe\uffff\n") {
+		t.Fatalf("message is %d bytes or holds characters that SQS rejects", len(body))
+	}
+	var message struct {
+		Task struct{ Arguments []string }
+	}
+	if err := json.Unmarshal([]byte(body), &message); err != nil || !reflect.DeepEqual(message.Task.Arguments, arguments) {
+		t.Fatalf("arguments changed: %v", err)
+	}
+}
+
 func TestIdempotentAdmission(t *testing.T) {
 	var calls []string
 	store := newFakeStore()

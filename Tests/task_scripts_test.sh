@@ -6,6 +6,11 @@ test_dir="$(mktemp -d)"
 trap 'rm -rf "${test_dir}"' EXIT
 mkdir -p "${test_dir}/inputs" "${test_dir}/wordcount" "${test_dir}/checksum"
 
+printf '안녕하세요 세계 여러분\nпривет world\n' > "${test_dir}/inputs/utf8.txt"
+"${tasks_dir}/wordcount.sh" "${test_dir}/inputs" "${test_dir}/wordcount"
+test "$(cat "${test_dir}/wordcount/utf8.txt.wordcount.txt")" = 5
+rm "${test_dir}/inputs/utf8.txt"
+
 trailing_newline=$'plain.txt\n'
 printf 'hello world\n' > "${test_dir}/inputs/.hidden.txt"
 for mode in hidden mixed; do

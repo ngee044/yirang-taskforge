@@ -12,7 +12,8 @@ for input_file in "${inputs_dir}"/*; do
     [ -f "${input_file}" ] || continue
     found=1
     base_name="${input_file##*/}"
-    word_count="$(wc -w < "${input_file}" | tr -d '[:space:]')"
+    # 기본 C 로캘의 wc는 ASCII가 아닌 문자를 단어로 세지 않습니다.
+    word_count="$(LC_ALL=C.UTF-8 wc -w < "${input_file}" | tr -d '[:space:]')"
     echo "${word_count}" > "${outputs_dir}/${base_name}.wordcount.txt"
     echo "wordcount: ${base_name} -> ${word_count} words"
 done

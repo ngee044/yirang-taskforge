@@ -16,4 +16,5 @@ USER taskforge
 
 EXPOSE 8081
 
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8081", "--app-dir", "src"]
+# 본문 전송이 멈춘 연결은 스스로 끝나지 않으므로 종료를 기다리는 시간을 제한합니다.
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8081", "--app-dir", "src", "--timeout-graceful-shutdown", "5"]

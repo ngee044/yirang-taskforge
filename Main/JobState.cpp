@@ -1,9 +1,11 @@
 #include "JobState.h"
+#include "JsonText.h"
 #include "StorageKeys.h"
 
 #include <ctime>
 #include <format>
 #include <random>
+#include <utility>
 
 namespace
 {
@@ -92,7 +94,7 @@ auto JobState::load(void) -> std::expected<std::string, std::string>
 			return std::string{};
 		}
 		boost::system::error_code parse_error;
-		auto parsed = boost::json::parse(*original_, parse_error);
+		auto parsed = JsonText::parse(*original_, parse_error);
 		if (!parse_error && parsed.is_object())
 		{
 			document_ = std::move(parsed.as_object());
@@ -129,7 +131,7 @@ auto JobState::save(const std::string& status, const boost::json::object& update
 			std::random_device random;
 			token_ = std::format("{:08x}{:08x}{:08x}{:08x}", random(), random(), random(), random());
 		}
-		auto next = boost::json::serialize(document_);
+		auto next = JsonText::serialize(document_);
 		auto changed = redis_.eval<long long>(
 			transition, { id_, std::format("{}{}", StorageKeys::lease, id_), std::format("{}{}", StorageKeys::pending, id_), StorageKeys::dispatch },
 			{ original_.value_or(""), status, next, std::to_string(config_.redis_ttl_sec()), token_, lease_seconds(config_), dispatch.pending, dispatch.cleanup,
@@ -153,7 +155,13 @@ auto JobState::save(const std::string& status, const boost::json::object& update
 	}
 }
 
-auto JobState::has_lease(void) const -> bool { return !token_.empty(); }
+auto JobState::retry_count(void) const -> int
+{
+	const auto* count = document_.if_contains("retry_count");
+	return count && count->is_int64() && std::in_range<int>(count->as_int64()) ? static_cast<int>(count->as_int64()) : 0;
+}
+
+auto JobState::has_lease(void) const -> bool { return !token_.empty() && !unconfirmed_; }
 
 auto JobState::refresh(bool force) -> std::expected<void, std::string>
 {
@@ -173,7 +181,8 @@ auto JobState::refresh(bool force) -> std::expected<void, std::string>
 	}
 	catch (const sw::redis::Error& error)
 	{
-		token_.clear();
+		// 임대가 남아 있으면 재수신이 만료를 기다리게 되므로 토큰은 지우지 않고 소멸자가 해제하게 합니다.
+		unconfirmed_ = true;
 		return std::unexpected(std::format("cannot renew job lease [{}]: {}", id_, error.what()));
 	}
 }

@@ -153,4 +153,10 @@ if __name__ == "__main__":
     import uvicorn
 
     settings = get_settings()
-    uvicorn.run("app.main:app", host=settings.http_host, port=settings.http_port, log_level=settings.log_level)
+    uvicorn.run(
+        "app.main:app",
+        host=settings.http_host,
+        port=settings.http_port,
+        log_level=settings.log_level,
+        timeout_graceful_shutdown=5,
+    )

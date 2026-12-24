@@ -36,7 +36,7 @@ public:
 
 protected:
 	auto dispatch_pending(void) -> std::expected<void, std::string>;
-	auto dlq_backlog_monitor(void) -> std::expected<void, std::string>;
+	auto monitor_queues(void) -> std::expected<void, std::string>;
 
 private:
 	auto create_thread_pool(void) -> std::expected<void, std::string>;
@@ -47,19 +47,26 @@ private:
 	auto start_background_jobs(void) -> std::expected<void, std::string>;
 
 	auto handle_message(const std::string& message_body) -> std::expected<void, std::string>;
+	// 완료 기록으로 작업을 종결했으면 true, 기록이 없으면 false를 반환합니다.
+	auto settle_from_receipt(JobState& state, const boost::json::object& message) -> std::expected<bool, std::string>;
 	auto process_job(JobState& state, const boost::json::object& message, const std::string& message_body) -> std::expected<void, std::string>;
 	auto complete_job(JobState& state, const boost::json::object& receipt) -> std::expected<void, std::string>;
 	auto download_inputs(JobState& state, const boost::json::object& message, const std::filesystem::path& inputs_dir) -> std::expected<void, std::string>;
 	auto upload_outputs(JobState& state, const std::string& output_prefix, const std::filesystem::path& outputs_dir) -> std::expected<boost::json::array, std::string>;
-	auto handle_processing_failure(JobState& state, boost::json::object republish, const std::string& message_body, const std::string& reason)
+	auto handle_processing_failure(JobState& state,
+								   boost::json::object republish,
+								   const std::string& message_body,
+								   const std::string& reason,
+								   const TaskExecutionResult* result = nullptr) -> std::expected<void, std::string>;
+	auto fail_without_retry(JobState& state, const boost::json::object& message, const std::string& reason, const TaskExecutionResult* result = nullptr)
 		-> std::expected<void, std::string>;
-	auto fail_without_retry(JobState& state, const boost::json::object& message, const std::string& reason) -> std::expected<void, std::string>;
 
 	std::shared_ptr<Configurations> configurations_;
 	std::shared_ptr<Thread::ThreadPool> thread_pool_;
 	std::unique_ptr<sw::redis::Redis> redis_client_;
 	std::unique_ptr<AWSService::AWSS3Client> s3_client_;
 	std::unique_ptr<Aws::S3::S3Client> s3_object_client_;
+	std::unique_ptr<Aws::S3::S3Client> s3_transfer_client_;
 	std::unique_ptr<AWSService::AWSSQSConsumer> sqs_consumer_;
 	std::unique_ptr<JobDispatcher> dispatcher_;
 	std::unique_ptr<TaskExecutor> task_executor_;

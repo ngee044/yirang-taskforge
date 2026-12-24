@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -170,7 +171,7 @@ func (s *JobService) CreateJob(ctx context.Context, in CreateJobInput) (*CreateJ
 	if err != nil {
 		return nil, fmt.Errorf("marshal status: %w", err)
 	}
-	message, err := json.Marshal(queueMessage{
+	message, err := encodeMessage(queueMessage{
 		JobID:        jobID,
 		Mode:         "execute",
 		Task:         queueTask{Name: in.TaskName, Arguments: emptyIfNil(in.Arguments), TimeoutSec: in.TimeoutSec},
@@ -195,7 +196,7 @@ func (s *JobService) CreateJob(ctx context.Context, in CreateJobInput) (*CreateJ
 		}
 		job.TTL = max(job.TTL, minTTL)
 	}
-	pending, err := json.Marshal(map[string]any{"body": string(message), "group_id": s.groupID, "upload_until": uploadUntil, "publish_until": publishUntil})
+	pending, err := json.Marshal(map[string]any{"body": message, "group_id": s.groupID, "upload_until": uploadUntil, "publish_until": publishUntil})
 	if err != nil {
 		return nil, err
 	}
@@ -215,7 +216,7 @@ func (s *JobService) CreateJob(ctx context.Context, in CreateJobInput) (*CreateJ
 		return previousJob(prior, in)
 	}
 	if len(downloads) == 0 {
-		confirmed, sendErr := s.queue.Enqueue(ctx, string(message), s.groupID, jobID)
+		confirmed, sendErr := s.queue.Enqueue(ctx, message, s.groupID, jobID)
 		if confirmed || sendErr != nil {
 			failure := ""
 			if sendErr != nil {
@@ -239,6 +240,21 @@ func (s *JobService) CreateJob(ctx context.Context, in CreateJobInput) (*CreateJ
 		}
 	}
 	return &result, nil
+}
+
+// SQS does not accept U+FFFE or U+FFFF in a message body, so they travel as JSON escapes.
+var queueText = strings.NewReplacer("\ufffe", `\ufffe`, "\uffff", `\uffff`)
+
+// encodeMessage leaves HTML characters as they are. Escaping them makes a message
+// up to six times larger, and a valid request could then exceed the SQS size limit.
+func encodeMessage(message queueMessage) (string, error) {
+	var body strings.Builder
+	encoder := json.NewEncoder(&body)
+	encoder.SetEscapeHTML(false)
+	if err := encoder.Encode(message); err != nil {
+		return "", err
+	}
+	return queueText.Replace(strings.TrimSuffix(body.String(), "\n")), nil
 }
 
 func previousJob(prior string, in CreateJobInput) (*CreateJobResult, error) {

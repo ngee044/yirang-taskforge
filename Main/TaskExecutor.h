@@ -3,6 +3,7 @@
 #include "Configurations.h"
 
 #include <cstdint>
+#include <cstdio>
 #include <expected>
 #include <filesystem>
 #include <optional>
@@ -35,7 +36,7 @@ public:
 
 private:
 	auto resolve_executable(const std::string& executable) const -> std::filesystem::path;
-	auto read_stdout_tail(const std::filesystem::path& stdout_path) const -> std::string;
+	auto read_stdout_tail(std::FILE* stdout_file) const -> std::string;
 
 	std::vector<TaskDefinition> whitelist_;
 	std::string root_path_;

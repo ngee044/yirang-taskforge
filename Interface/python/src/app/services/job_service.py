@@ -8,6 +8,7 @@ import uuid
 from datetime import UTC, datetime
 from typing import Protocol
 
+import anyio
 import anyio.to_thread
 
 from app.core.admission import Admission
@@ -16,6 +17,8 @@ from app.schemas.jobs import CreateJobRequest, CreateJobResponse, UploadURL
 
 logger = logging.getLogger("taskforge")
 _PUBLICATION_WINDOW_SEC = 120
+_PUBLISH_THREADS = 40
+_PUBLISH_TIMEOUT_SEC = 5
 
 
 class S3Presigner(Protocol):
@@ -53,6 +56,8 @@ class JobService:
         self._presign_ttl_sec = presign_ttl_sec
         self._status_ttl_sec = status_ttl_sec
         self._message_group_id = message_group_id
+        # SQS가 응답하지 않아도 URL 서명과 준비 점검이 공용 스레드를 쓸 수 있어야 한다
+        self._publishers = anyio.CapacityLimiter(_PUBLISH_THREADS)
 
     async def create_job(self, request: CreateJobRequest, request_key: str = "") -> CreateJobResponse:
         identity = {
@@ -121,6 +126,8 @@ class JobService:
             },
             ensure_ascii=False,
         )
+        # SQS는 본문에 U+FFFE·U+FFFF를 허용하지 않으므로 JSON 이스케이프로 전달한다
+        message = message.replace("\ufffe", "\\ufffe").replace("\uffff", "\\uffff")
 
         result = CreateJobResponse(job_id=job_id, upload_urls=upload_urls)
         start_sec = int(started.timestamp())
@@ -145,7 +152,10 @@ class JobService:
             return previous_job(prior)
         if not downloads:
             try:
-                confirmed = await anyio.to_thread.run_sync(self._queue.enqueue, message, self._message_group_id, job_id)
+                with anyio.fail_after(_PUBLISH_TIMEOUT_SEC):
+                    confirmed = await anyio.to_thread.run_sync(
+                        self._queue.enqueue, message, self._message_group_id, job_id, limiter=self._publishers
+                    )
             except EnqueueError:
                 status.update(
                     status="failed",

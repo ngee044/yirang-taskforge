@@ -1,3 +1,4 @@
+#include "JsonText.h"
 #include "MessageValidation.h"
 #include "TaskDLQ.h"
 #include "TaskExecutor.h"
@@ -12,6 +13,8 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
+#include <vector>
 
 #include <pthread.h>
 #include <sys/resource.h>
@@ -65,6 +68,17 @@ namespace
 		auto invalid = message;
 		invalid["output_prefix"] = "taskforge/receipts/";
 		require(!MessageValidation::validate_request(invalid), "reserved receipt path accepted as task output");
+		for (const auto& path : { "/", "/a/", "a//b/", "a/./b/", "a/../b/", "taskforge//receipts/", "x/../taskforge/receipts/" })
+		{
+			invalid["output_prefix"] = path;
+			require(!MessageValidation::validate_request(invalid), "output path rewritten by the SDK accepted");
+		}
+		for (const auto& path : { "reports", "a/b-", "a.b/..c/.d/" })
+		{
+			auto valid = message;
+			valid["output_prefix"] = path;
+			require(MessageValidation::validate_request(valid).has_value(), "valid output prefix rejected");
+		}
 		invalid = message;
 		invalid["task"].as_object()["name"] = boost::json::parse(R"("wordcount\u0000other")");
 		require(!MessageValidation::validate_request(invalid), "truncated task name accepted");
@@ -116,16 +130,48 @@ namespace
 		args.push_back("");
 		require(!MessageValidation::validate_request(bounded), "too many arguments");
 
-		for (const auto& key : { "a/", "a/.", "a/..", "b/file" })
+		for (const auto& key : { "a/", "a/.", "a/..", "b/file", "/c", "a//c", "a/./c", "a/../c" })
 		{
 			invalid = message;
 			input["key"] = key;
 			invalid["download_s3"].as_array().push_back(input);
-			require(!MessageValidation::validate_request(invalid), "invalid or duplicate local filename accepted");
+			require(!MessageValidation::validate_request(invalid), "invalid object key or duplicate local filename accepted");
 		}
 		invalid = message;
 		invalid["download_s3"].as_array()[0].as_object()["key"] = boost::json::parse(R"("a/file\u0000x")");
 		require(!MessageValidation::validate_request(invalid), "truncated object key accepted");
+	}
+
+	auto test_json_text(void) -> void
+	{
+		const std::string replacement = "\xEF\xBF\xBD";
+		const std::vector<std::pair<std::string, std::string>> cases{
+			{ "한글 🙂 \n\"", "한글 🙂 \n\"" },
+			{ "a\xFF"
+			  "b",
+			  "a" + replacement + "b" },
+			// 잘린 문자, 과잉 인코딩, 서로게이트, U+10FFFF 초과
+			{ "\xEA\xB0", replacement + replacement },
+			{ "\xC0\xAF", replacement + replacement },
+			{ "\xED\xA0\x80", replacement + replacement + replacement },
+			{ "\xF4\x90\x80\x80", replacement + replacement + replacement + replacement },
+			// 뒤따르는 따옴표까지 지우면 JSON 구조가 깨집니다.
+			{ "\xE2\"", replacement + "\"" },
+		};
+		for (const auto& [raw, expected] : cases)
+		{
+			boost::json::object document;
+			document["value"] = raw;
+			const auto text = JsonText::serialize(document);
+			require(JsonText::is_utf8(raw) == (raw == expected), "UTF-8 validity misjudged");
+			require(boost::json::parse(text).as_object().at("value").as_string() == expected, "invalid UTF-8 was not replaced");
+		}
+
+		boost::system::error_code error;
+		auto legacy = JsonText::parse("{\"status\":\"done\",\"stdout_tail\":\"\xFF\"}", error);
+		require(!error && legacy.as_object().at("status").as_string() == "done", "document written by an older worker rejected");
+		JsonText::parse("not-json", error);
+		require(error.failed(), "malformed document accepted");
 	}
 
 	auto test_dlq(void) -> void
@@ -138,8 +184,11 @@ namespace
 		require(inherited && inherited.value() == 4 && !dlq.can_retry(inherited.value()), "inbound retry count lost");
 		auto cached = dlq.record_failure("job", "{}", "failure", 0);
 		require(cached && cached.value() == 5, "local retry count lost");
+		dlq.record_failure("job", "{}", "binary \xFF output", 0);
+		auto binary = dlq.record_failure("job", "{}", "failure", 0);
+		require(binary && binary.value() == 7, "retry count lost after a reason that is not UTF-8");
 		dlq.remove("job");
-		require(dlq.pending_count() == 0, "terminal entry was not removed");
+		require(dlq.pending_jobs().empty(), "terminal entry was not removed");
 		std::ofstream(directory.path() / "job.json") << "invalid json";
 		auto repaired = dlq.record_failure("job", "{}", "failure", 2);
 		require(repaired && repaired.value() == 3, "corrupt cache lost inbound count");
@@ -179,7 +228,10 @@ namespace
 								 "fail) exit 7 ;;\n"
 								 "long) sleep 4 ;;\n"
 								 "signal) kill -TERM $$; echo signal-was-blocked ;;\n"
-								 "timeout) (sleep 2; echo survived > \"$2/descendant.txt\") & wait ;;\n"
+								 "leave) (sleep 1; echo survived > \"$2/left.txt\") & ;;\n"
+								 "link) echo visible; ln -sf \"$1/payload.txt\" \"$2/../swapped\" ;;\n"
+								 "pipe) echo visible; rm \"$2/../swapped\"; mkfifo \"$2/../swapped\" ;;\n"
+								 "timeout) echo progress; (sleep 2; echo survived > \"$2/descendant.txt\") & wait ;;\n"
 								 "esac\n";
 		std::filesystem::permissions(script, std::filesystem::perms::owner_all);
 		TaskDefinition definition{ "test", script.string(), "test fixture" };
@@ -204,15 +256,35 @@ namespace
 		require(pthread_sigmask(SIG_BLOCK, &signals, &previous) == 0, "cannot block test signal");
 		auto signaled = executor.execute(definition, { "signal" }, inputs, outputs, directory.path() / "stdout", 0, "task-id");
 		require(pthread_sigmask(SIG_SETMASK, &previous, nullptr) == 0, "cannot restore test signal mask");
-		require(signaled && signaled.value().exit_code != 0 && signaled.value().stdout_tail.empty(), "worker signal mask leaked into task");
+		require(signaled && signaled.value().exit_code == 128 + SIGTERM && signaled.value().stdout_tail.empty(),
+				"worker signal mask leaked into task or the signal was reported as an exit code");
+
+		auto missing = executor.execute({ "missing", "tasks/missing.sh", "" }, {}, inputs, outputs, directory.path() / "stdout", 0, "task-id");
+		require(!missing && missing.error().find('/') == std::string::npos, "missing executable exposed its path");
+		auto broken = directory.path() / "broken.sh";
+		std::ofstream(broken) << "#!/nonexistent\n";
+		std::filesystem::permissions(broken, std::filesystem::perms::owner_all);
+		auto unusable = executor.execute({ "broken", broken.string(), "" }, {}, inputs, outputs, directory.path() / "stdout", 0, "task-id");
+		require(!unusable && unusable.error().find('/') == std::string::npos, "launch failure exposed a source path");
+
+		auto left = executor.execute(definition, { "leave" }, inputs, outputs, directory.path() / "stdout", 0, "task-id");
+		require(left && left.value().exit_code == 0, "task with a background process failed");
+
+		for (const auto* replacement : { "link", "pipe" })
+		{
+			auto swapped = executor.execute(definition, { replacement }, inputs, outputs, directory.path() / "swapped", 0, "task-id");
+			require(swapped && swapped.value().stdout_tail == "visible\n", "stdout was read from a file that the task had swapped in");
+			std::filesystem::remove(directory.path() / "swapped");
+		}
 
 		TaskExecutor short_timeout({ definition }, directory.path().string(), 1);
 		auto started = std::chrono::steady_clock::now();
 		auto timed = short_timeout.execute(definition, { "timeout" }, inputs, outputs, directory.path() / "stdout", 30, "task-id");
-		require(!timed && timed.error().find("timed out after 1 seconds") != std::string::npos, "timeout was not capped");
+		require(!timed && timed.error().find("timed out after 1 seconds: progress") != std::string::npos, "timeout was not capped or lost the output so far");
 		require(std::chrono::steady_clock::now() - started < std::chrono::seconds(3), "timeout did not bound task execution");
 		std::this_thread::sleep_for(std::chrono::seconds(2));
 		require(!std::filesystem::exists(outputs / "descendant.txt"), "descendant survived timeout");
+		require(!std::filesystem::exists(outputs / "left.txt"), "background process outlived its task");
 
 		TaskExecutor capped({ definition }, directory.path().string(), 2);
 		auto large = capped.execute(definition, { "long" }, inputs, outputs, directory.path() / "stdout", 4294967297LL, "task-id");
@@ -229,6 +301,10 @@ auto main(int argc, char* argv[]) -> int
 		if (group == "validation")
 		{
 			test_validation();
+		}
+		else if (group == "json_text")
+		{
+			test_json_text();
 		}
 		else if (group == "dlq")
 		{

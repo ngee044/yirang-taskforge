@@ -9,6 +9,8 @@
 #include <filesystem>
 #include <format>
 #include <limits>
+#include <type_traits>
+#include <utility>
 
 using namespace Utilities;
 
@@ -195,19 +197,19 @@ auto Configurations::load(void) -> void
 			target = message.at(key).as_string().c_str();
 		}
 	};
-	auto read_int = [&message](const char* key, int& target) -> void
+	auto read_int = [&message](const char* key, auto& target) -> void
 	{
-		if (message.contains(key) && message.at(key).is_int64())
+		const auto* value = message.if_contains(key);
+		if (value == nullptr)
 		{
-			target = (int)message.at(key).as_int64();
+			return;
 		}
-	};
-	auto read_long = [&message](const char* key, long& target) -> void
-	{
-		if (message.contains(key) && message.at(key).is_int64())
+		if (!value->is_int64() || !std::in_range<std::remove_reference_t<decltype(target)>>(value->as_int64()))
 		{
-			target = (long)message.at(key).as_int64();
+			Logger::handle().write(LogTypes::Warning, std::format("configuration [{}] is not a valid integer: using {}", key, target));
+			return;
 		}
+		target = static_cast<std::remove_reference_t<decltype(target)>>(value->as_int64());
 	};
 
 	read_string("worker_title", worker_title_);
@@ -219,7 +221,7 @@ auto Configurations::load(void) -> void
 	read_string("redis_host", redis_host_);
 	read_int("redis_port", redis_port_);
 	read_int("redis_db_index", redis_db_index_);
-	read_long("redis_ttl_sec", redis_ttl_sec_);
+	read_int("redis_ttl_sec", redis_ttl_sec_);
 	auto read_timeout = [&message](const char* key, int& target)
 	{
 		if (const auto* value = message.if_contains(key))
@@ -335,43 +337,24 @@ auto Configurations::validate_configuration(void) -> void
 		dlq_path_ = (std::filesystem::path(root_path_) / "dlq").string();
 	}
 
-	if (redis_port_ <= 0 || redis_port_ > 65535)
+	auto limit = [](const char* key, auto& value, auto minimum, auto maximum, auto fallback) -> void
 	{
-		redis_port_ = 6379;
-	}
-
-	if (redis_ttl_sec_ < 0)
-	{
-		redis_ttl_sec_ = 3600;
-	}
-
-	if (sqs_wait_time_seconds_ < 0 || sqs_wait_time_seconds_ > 20)
-	{
-		sqs_wait_time_seconds_ = 5;
-	}
-
-	if (sqs_visibility_timeout_ <= 0)
-	{
-		sqs_visibility_timeout_ = 60;
-	}
-
-	if (sqs_max_number_of_messages_ <= 0 || sqs_max_number_of_messages_ > 10)
-	{
-		sqs_max_number_of_messages_ = 1;
-	}
-
-	if (presign_ttl_sec_ <= 0)
-	{
-		presign_ttl_sec_ = 600;
-	}
-
-	if (dlq_max_retry_count_ < 0)
-	{
-		dlq_max_retry_count_ = 3;
-	}
-
-	if (default_timeout_sec_ <= 0)
-	{
-		default_timeout_sec_ = 30;
-	}
+		if (value < minimum || value > maximum)
+		{
+			Logger::handle().write(LogTypes::Warning, std::format("configuration [{}={}] is out of range: using {}", key, value, fallback));
+			value = fallback;
+		}
+	};
+	constexpr int unlimited = std::numeric_limits<int>::max();
+	limit("write_interval", write_interval_, 0, 65535, 1000);
+	limit("redis_port", redis_port_, 1, 65535, 6379);
+	limit("redis_ttl_sec", redis_ttl_sec_, 0L, std::numeric_limits<long>::max(), 3600L);
+	// SQS와 서명 URL의 상한을 넘는 값은 서비스가 거절합니다.
+	limit("sqs_wait_time_seconds", sqs_wait_time_seconds_, 0, 20, 5);
+	limit("sqs_visibility_timeout", sqs_visibility_timeout_, 1, 43200, 60);
+	limit("sqs_max_number_of_messages", sqs_max_number_of_messages_, 1, 10, 1);
+	limit("presign_ttl_sec", presign_ttl_sec_, 1, 604800, 600);
+	limit("dlq_max_retry_count", dlq_max_retry_count_, 0, unlimited, 3);
+	limit("dlq_backlog_alert_count", dlq_backlog_alert_count_, 1, unlimited, 10);
+	limit("default_timeout_sec", default_timeout_sec_, 1, unlimited, 30);
 }

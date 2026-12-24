@@ -1,5 +1,6 @@
 #include "JobDispatcher.h"
 
+#include "Converter.h"
 #include "JobState.h"
 #include "Logger.h"
 #include "MessageValidation.h"
@@ -7,6 +8,7 @@
 
 #include <aws/s3/model/DeleteObjectRequest.h>
 #include <aws/s3/model/HeadObjectRequest.h>
+#include <aws/sqs/model/GetQueueAttributesRequest.h>
 #include <aws/sqs/model/SendMessageRequest.h>
 
 #include <algorithm>
@@ -20,6 +22,7 @@ using namespace Utilities;
 namespace
 {
 	constexpr int64_t dispatch_lease_ms = 30000;
+	constexpr int64_t cleanup_retry_ms = 300000;
 	constexpr int publication_window_sec = 120;
 
 	// ZSET 점수를 다음 시도 시각으로 사용합니다. 도중에 워커가 종료돼도 항목이 남습니다.
@@ -76,10 +79,14 @@ JobDispatcher::JobDispatcher(
 
 auto JobDispatcher::send_message(const std::string& body, const std::string& group, const std::string& deduplication_id) const -> std::expected<void, std::string>
 {
+	// SQS는 본문에 U+FFFE·U+FFFF를 허용하지 않습니다. JSON 문자열 안에만 나타나므로 이스케이프로 바꿉니다.
+	auto text = Converter::replace2(body, "\xEF\xBF\xBE", "\\ufffe");
+	Converter::replace(text, "\xEF\xBF\xBF", "\\uffff");
+
 	// CppToolkit의 발행 래퍼는 응답 ID를 제공하지 않아 빈 성공 응답과 확인된 발행을 구별할 수 없습니다.
 	Aws::SQS::Model::SendMessageRequest request;
 	request.SetQueueUrl(config_.sqs_request_queue_url().c_str());
-	request.SetMessageBody(body.c_str());
+	request.SetMessageBody(text.c_str());
 	request.SetMessageGroupId(group.c_str());
 	request.SetMessageDeduplicationId(deduplication_id.c_str());
 	auto sent = publisher_->SendMessage(request);
@@ -90,6 +97,19 @@ auto JobDispatcher::send_message(const std::string& body, const std::string& gro
 	if (sent.GetResult().GetMessageId().empty())
 	{
 		return std::unexpected("missing SQS message ID");
+	}
+	return {};
+}
+
+auto JobDispatcher::check_queue(void) const -> std::expected<void, std::string>
+{
+	Aws::SQS::Model::GetQueueAttributesRequest request;
+	request.SetQueueUrl(config_.sqs_request_queue_url().c_str());
+	request.AddAttributeNames(Aws::SQS::Model::QueueAttributeName::QueueArn);
+	auto reply = publisher_->GetQueueAttributes(request);
+	if (!reply.IsSuccess())
+	{
+		return std::unexpected(std::string(reply.GetError().GetMessage().c_str()));
 	}
 	return {};
 }
@@ -147,6 +167,12 @@ auto JobDispatcher::delete_inputs(const std::vector<std::string>& keys) const ->
 
 auto JobDispatcher::process_one(void) -> std::expected<bool, std::string>
 {
+	// 오류를 반환하면 발행 스레드가 쉬므로, 항목 하나의 문제는 기록만 하고 다음 항목을 바로 처리하게 합니다.
+	auto skip = [](const std::string& reason) -> bool
+	{
+		Logger::handle().write(LogTypes::Warning, reason);
+		return true;
+	};
 	try
 	{
 		const auto now = now_ms();
@@ -159,7 +185,7 @@ auto JobDispatcher::process_one(void) -> std::expected<bool, std::string>
 		const auto& id = *claimed;
 		if (!MessageValidation::is_valid_job_id(id))
 		{
-			return std::unexpected("invalid dispatch ID");
+			return skip("invalid dispatch ID");
 		}
 		const auto key = std::format("{}{}", StorageKeys::pending, id);
 		auto raw = redis_.get(key).value_or("");
@@ -170,13 +196,28 @@ auto JobDispatcher::process_one(void) -> std::expected<bool, std::string>
 			update("");
 			return true;
 		}
-		auto pending = boost::json::parse(raw).as_object();
-		const auto body = std::string(pending.at("body").as_string().c_str());
-		const auto message = boost::json::parse(body).as_object();
-		const auto keys = input_keys(message, id, config_.s3_bucket());
-		if (!keys)
+		boost::json::object pending;
+		boost::json::object message;
+		std::string body;
+		std::string group;
+		int64_t upload_until = 0;
+		int64_t publish_until = 0;
+		bool cleanup = false;
+		std::expected<std::vector<std::string>, std::string> keys;
+		try
 		{
-			return std::unexpected(keys.error());
+			pending = boost::json::parse(raw).as_object();
+			upload_until = pending.at("upload_until").as_int64();
+			publish_until = pending.at("publish_until").as_int64();
+			group = pending.at("group_id").as_string().c_str();
+			body = pending.at("body").as_string().c_str();
+			message = boost::json::parse(body).as_object();
+			keys = input_keys(message, id, config_.s3_bucket());
+			cleanup = keys && pending.contains("cleanup") && pending.at("cleanup").as_bool();
+		}
+		catch (const std::exception&)
+		{
+			keys = std::unexpected(std::format("invalid dispatch record [{}]", id));
 		}
 
 		JobState state(redis_, config_, id);
@@ -185,20 +226,20 @@ auto JobDispatcher::process_one(void) -> std::expected<bool, std::string>
 		{
 			return std::unexpected(status.error());
 		}
-		bool cleanup = pending.contains("cleanup") && pending.at("cleanup").as_bool();
 		if (!status->empty() && *status != "queued" && !(cleanup && *status == "failed"))
 		{
 			update("");
 			return true;
 		}
 
-		const auto upload_until = pending.at("upload_until").as_int64();
-		auto publish_until = pending.at("publish_until").as_int64();
 		auto expire = [&](const std::string& reason, const std::string& next) -> std::expected<void, std::string>
 		{
 			boost::json::object updates;
-			updates["task_name"] = message.at("task").as_object().at("name");
-			updates["enqueued_at"] = message.at("enqueued_at");
+			if (keys)
+			{
+				updates["task_name"] = message.at("task").as_object().at("name");
+				updates["enqueued_at"] = message.at("enqueued_at");
+			}
 			updates["failure_reason"] = reason;
 			auto saved = state.save("failed", updates, DispatchGuard{ raw, std::to_string(lease_until), next });
 			if (saved)
@@ -207,6 +248,20 @@ auto JobDispatcher::process_one(void) -> std::expected<bool, std::string>
 			}
 			return saved;
 		};
+		if (!keys)
+		{
+			// 설정이 다른 워커가 처리할 수 있도록 발행 시한까지 기다립니다. 내용을 신뢰할 수 없으므로 입력은 지우지 않습니다.
+			if (now_ms() / 1000 < (upload_until > 0 ? upload_until + publication_window_sec : publish_until))
+			{
+				return skip(keys.error());
+			}
+			auto saved = expire(keys.error(), "");
+			if (!saved)
+			{
+				return std::unexpected(saved.error());
+			}
+			return true;
+		}
 		if (!cleanup && upload_until > 0)
 		{
 			const auto ready = inputs_ready(*keys, upload_until,
@@ -232,7 +287,7 @@ auto JobDispatcher::process_one(void) -> std::expected<bool, std::string>
 				{
 					update(raw, now_ms() + 5000);
 				}
-				return std::unexpected(std::format("dispatch [{}]: {}", id, ready.error()));
+				return skip(std::format("dispatch [{}]: {}", id, ready.error()));
 			}
 			if (ready && !*ready && now / 1000 <= upload_until)
 			{
@@ -264,7 +319,11 @@ auto JobDispatcher::process_one(void) -> std::expected<bool, std::string>
 			auto removed = delete_inputs(*keys);
 			if (!removed)
 			{
-				return std::unexpected(std::format("cleanup [{}]: {}", id, removed.error()));
+				if (running_.load())
+				{
+					update(raw, now_ms() + cleanup_retry_ms);
+				}
+				return skip(std::format("cleanup [{}]: {}", id, removed.error()));
 			}
 			update("");
 			return true;
@@ -287,7 +346,7 @@ auto JobDispatcher::process_one(void) -> std::expected<bool, std::string>
 			return true;
 		}
 		raw = std::move(sending);
-		auto sent = send_message(body, pending.at("group_id").as_string().c_str(), id);
+		auto sent = send_message(body, group, id);
 		const auto elapsed = now_ms() - (publish_until - publication_window_sec) * 1000;
 		if (sent)
 		{
@@ -300,7 +359,7 @@ auto JobDispatcher::process_one(void) -> std::expected<bool, std::string>
 			auto backoff = 1000LL << std::clamp<int64_t>(attempts - 1, 0, 3);
 			auto delay = backoff + std::uniform_int_distribution<int64_t>(0, backoff / 2)(generator);
 			update(raw, std::min<int64_t>(now_ms() + delay, publish_until * 1000));
-			Logger::handle().write(LogTypes::Warning, std::format("dispatch [{}] unconfirmed attempts={} elapsed_ms={}", id, attempts, elapsed));
+			Logger::handle().write(LogTypes::Warning, std::format("dispatch [{}] unconfirmed attempts={} elapsed_ms={}: {}", id, attempts, elapsed, sent.error()));
 		}
 		return true;
 	}

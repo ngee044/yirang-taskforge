@@ -70,6 +70,14 @@ test_api() {
     fi
     pass "${name}: /readyz ready"
 
+    local health
+    health="$(curl -s "http://${HOST}:${port}/healthz")"
+    if [ "$(json_get "${health}" "j['status'] == 'ok' and isinstance(j['uptime_sec'], (int, float))")" = True ]; then
+        pass "${name}: /healthz reports uptime_sec in seconds"
+    else
+        fail "${name}: unexpected /healthz response: ${health}"
+    fi
+
     # task catalog
     local catalog
     catalog="$(curl -sf "http://${HOST}:${port}/api/v1/tasks")"

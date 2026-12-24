@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -37,9 +38,9 @@ func TestReadiness(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			called := 0
+			var called atomic.Int32
 			probe := probeFunc(func(ctx context.Context) error {
-				called++
+				called.Add(1)
 				deadline, ok := ctx.Deadline()
 				if !ok || time.Until(deadline) > 3*time.Second {
 					t.Error("readiness probe must have a deadline within 3 seconds")
@@ -62,8 +63,8 @@ func TestReadiness(t *testing.T) {
 			if err := json.Unmarshal(recorder.Body.Bytes(), &body); err != nil {
 				t.Fatalf("decode readiness response: %v", err)
 			}
-			if body.Status != tc.wantState || called != 3 || len(body.Checks) != 3 {
-				t.Fatalf("unexpected readiness result: %s (probes = %d)", recorder.Body, called)
+			if body.Status != tc.wantState || called.Load() != 3 || len(body.Checks) != 3 {
+				t.Fatalf("unexpected readiness result: %s (probes = %d)", recorder.Body, called.Load())
 			}
 			for name, check := range body.Checks {
 				if check != tc.wantCheck {
@@ -80,11 +81,11 @@ func TestReadiness(t *testing.T) {
 func TestReadinessPropagatesRequestCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	called := 0
+	var called atomic.Int32
 	probe := probeFunc(func(ctx context.Context) error {
-		called++
+		called.Add(1)
 		if !errors.Is(ctx.Err(), context.Canceled) {
-			t.Fatal("readiness probe did not receive request cancellation")
+			t.Error("readiness probe did not receive request cancellation")
 		}
 		return ctx.Err()
 	})
@@ -93,7 +94,42 @@ func TestReadinessPropagatesRequestCancellation(t *testing.T) {
 	router.GET("/readyz", handler.Readiness)
 	recorder := httptest.NewRecorder()
 	router.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/readyz", nil).WithContext(ctx))
-	if recorder.Code != http.StatusServiceUnavailable || called != 3 {
-		t.Fatalf("status = %d, probes = %d", recorder.Code, called)
+	if recorder.Code != http.StatusServiceUnavailable || called.Load() != 3 {
+		t.Fatalf("status = %d, probes = %d", recorder.Code, called.Load())
+	}
+}
+
+func TestReadinessReportsOnlyStalledDependencies(t *testing.T) {
+	// Map iteration order is random, so one request could pass by chance.
+	for range 20 {
+		probed := make(chan struct{})
+		healthy := probeFunc(func(ctx context.Context) error {
+			close(probed)
+			return ctx.Err()
+		})
+		// Holds back a sequential handler until the deadline without slowing a concurrent one.
+		stalled := probeFunc(func(ctx context.Context) error {
+			select {
+			case <-probed:
+			case <-ctx.Done():
+			}
+			return context.DeadlineExceeded
+		})
+		handler := NewHealthHandler(map[string]Pinger{"redis": healthy, "sqs": stalled, "s3": stalled})
+		router := gin.New()
+		router.GET("/readyz", handler.Readiness)
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		recorder := httptest.NewRecorder()
+		router.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/readyz", nil).WithContext(ctx))
+		cancel()
+		var body struct {
+			Checks map[string]string `json:"checks"`
+		}
+		if err := json.Unmarshal(recorder.Body.Bytes(), &body); err != nil {
+			t.Fatalf("decode readiness response: %v", err)
+		}
+		if body.Checks["redis"] != "ok" || body.Checks["sqs"] != "unavailable" || body.Checks["s3"] != "unavailable" {
+			t.Fatalf("unexpected checks: %v", body.Checks)
+		}
 	}
 }

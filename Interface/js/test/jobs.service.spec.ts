@@ -127,6 +127,17 @@ describe('JobsService', () => {
     expect(message.task).toEqual({ name: 'wordcount', arguments: [] });
   });
 
+  it('escapes characters that SQS rejects', async () => {
+    const { service, sentBodies } = makeService();
+    const args = ['a\ufffe\uffffb', '<한글>'];
+
+    await service.createJob({ task_name: 'wordcount', arguments: args });
+
+    expect(sentBodies[0]).not.toMatch(/[\ufffe\uffff]/);
+    const message = JSON.parse(sentBodies[0]) as { task: { arguments: string[] } };
+    expect(message.task.arguments).toEqual(args);
+  });
+
   it('maps queue failure to EnqueueError', async () => {
     const { service, stored } = makeService({ enqueueFails: true });
 

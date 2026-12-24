@@ -15,6 +15,20 @@ namespace
 	{
 		return value != nullptr && value->is_string() && !value->as_string().empty() && value->as_string().find('\0') == boost::json::string::npos;
 	}
+
+	// AWS SDK는 빈 구간과 '.', '..'을 정리한 경로로 요청하므로, 이런 키는 적힌 것과 다른 객체를 가리킵니다.
+	auto is_exact_path(std::string_view path) -> bool
+	{
+		for (size_t begin = 0, end = path.find('/'); end != std::string_view::npos; begin = end + 1, end = path.find('/', begin))
+		{
+			const auto segment = path.substr(begin, end - begin);
+			if (segment.empty() || segment == "." || segment == "..")
+			{
+				return false;
+			}
+		}
+		return true;
+	}
 }
 
 auto MessageValidation::is_valid_job_id(std::string_view job_id) -> bool
@@ -128,6 +142,10 @@ auto MessageValidation::validate_request(const boost::json::object& message) -> 
 		{
 			return std::unexpected("download_s3.key must be a non-empty string without NUL");
 		}
+		if (!is_exact_path(entry_object.at("key").as_string()))
+		{
+			return std::unexpected("download_s3.key must not contain empty, '.' or '..' path segments");
+		}
 
 		// S3 경로가 달라도 워커는 모든 입력을 한 디렉터리에 저장합니다.
 		auto filename = std::filesystem::path(entry_object.at("key").as_string().c_str()).filename().string();
@@ -149,6 +167,10 @@ auto MessageValidation::validate_request(const boost::json::object& message) -> 
 	if (!is_nonempty_text(message.if_contains("output_prefix")))
 	{
 		return std::unexpected("output_prefix must be a non-empty string without NUL");
+	}
+	if (!is_exact_path(message.at("output_prefix").as_string()))
+	{
+		return std::unexpected("output_prefix must not contain empty, '.' or '..' path segments");
 	}
 	if (message.at("output_prefix").as_string().starts_with(StorageKeys::receipts))
 	{

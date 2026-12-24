@@ -19,6 +19,7 @@ _TRANSIENT_ERRORS = {
     "ThrottledException",
     "TooManyRequestsException",
     "KmsThrottled",
+    "KMS.ThrottlingException",
     "RequestLimitExceeded",
     "SlowDown",
 }

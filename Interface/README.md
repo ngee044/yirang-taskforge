@@ -40,6 +40,7 @@ yirang-taskforge의 작업 접수/조회 API입니다. 세 구현은 [공통 계
 | 변수 | 기본값 | 설명 |
 |---|---|---|
 | `AWS_REGION` | `us-east-1` | |
+| `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` | (없음) | SDK 기본 자격증명 체인을 따릅니다. LocalStack도 서명이 필요하므로 `test`처럼 임의의 값을 지정합니다. |
 | `AWS_ENDPOINT_URL` | (없음) | LocalStack 등 커스텀 엔드포인트. 지정 시 S3 path-style |
 | `S3_BUCKET` | `taskforge-jobs` | |
 | `SQS_REQUEST_QUEUE_URL` | — | **필수** (없으면 부트 실패) |
