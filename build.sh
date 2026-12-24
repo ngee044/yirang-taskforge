@@ -31,10 +31,11 @@ if [ "$(uname -s)" = "Darwin" ]; then
     fi
 fi
 
+# macOS 기본 bash 3.2는 set -u에서 빈 배열을 펼치면 중단되므로, 값이 있을 때만 펼친다
 cmake -S . -B build -G Ninja \
     -DCMAKE_TOOLCHAIN_FILE="${TOOLCHAIN}" \
     -DCMAKE_BUILD_TYPE=Release \
     -DBUILD_SHARED_LIBS=OFF \
-    "${EXTRA_CMAKE_ARGS[@]}"
+    ${EXTRA_CMAKE_ARGS[@]+"${EXTRA_CMAKE_ARGS[@]}"}
 
 cmake --build build -j

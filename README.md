@@ -182,18 +182,21 @@ queued ──> failed (업로드 만료, 발행 거절·확인 기한 초과, �
 ```bash
 # Go
 cd Interface/golang
+AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test \
 SQS_REQUEST_QUEUE_URL=http://localhost:4566/000000000000/taskforge-jobs-request.fifo \
 AWS_ENDPOINT_URL=http://localhost:4566 go run ./cmd/api
 
 # Python
 cd Interface/python
 python3 -m venv .venv && .venv/bin/pip install -e ".[dev]"
+AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test \
 SQS_REQUEST_QUEUE_URL=... AWS_ENDPOINT_URL=http://localhost:4566 \
   .venv/bin/uvicorn app.main:app --app-dir src --port 8081
 
 # NestJS
 cd Interface/js
 npm install && npm run build
+AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test \
 SQS_REQUEST_QUEUE_URL=... AWS_ENDPOINT_URL=http://localhost:4566 npm start
 ```
 

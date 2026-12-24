@@ -4,6 +4,7 @@ services:
   localstack:
     image: localstack/localstack:3
     container_name: taskforge-localstack
+    restart: unless-stopped
     environment:
       - SERVICES=s3,sqs
       - AWS_DEFAULT_REGION=us-east-1
@@ -22,6 +23,7 @@ services:
   redis:
     image: redis:7-alpine
     container_name: taskforge-redis
+    restart: unless-stopped
     command: ["redis-server", "--save", "", "--appendonly", "yes", "--appendfsync", "everysec"]
     volumes:
       - taskforge-redis:/data
@@ -62,7 +64,7 @@ services:
     healthcheck:
       # 프로세스 존재만 확인한다. 설정 누락으로 큐를 소비하지 못하는 상태는 이 검사로
       # 걸러지지 않으므로, 워커가 필수 설정 검증 실패 시 exit 1로 종료하고 위 restart 정책이
-      # 재시작 루프로 드러내는 방식으로 보완한다 (YTF-VER-001 VER-M-24 부분 완화)
+      # 재시작 루프로 드러내는 방식으로 보완한다
       test: ["CMD", "pgrep", "-f", "TaskForgeWorker"]
       interval: 10s
       timeout: 3s
