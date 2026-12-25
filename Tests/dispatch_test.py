@@ -138,7 +138,8 @@ def main() -> None:
             assert 137 not in codes.values(), codes
             print("PASS: APIs stop within the grace period while a request body is stalled")
         except BaseException:
-            print(docker("logs", "--tail", "60", worker))
+            for container in (worker, *(f"{prefix}-{name}" for name, _, _ in apis)):
+                print(f"--- {container}", docker("logs", "--tail", "60", container), sep="\n")
             raise
         finally:
             subprocess.run(["docker", "rm", "-f", probe], capture_output=True, timeout=15, check=False)

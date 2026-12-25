@@ -478,7 +478,8 @@ def lost_replies() -> None:
             for key in ("", str(uuid.uuid4())):
                 job = post(f"{lang}-relayed", {"task_name": "success"}, key=key)["job_id"]
                 assert admissions.count(job) == 2, (lang, key, admissions.count(job))
-                assert calls.count(job) == 1 and not db.exists("taskforge:pending:" + job), (lang, key)
+                assert calls.count(job) == 1, (lang, key, calls.count(job))
+                assert not db.exists("taskforge:pending:" + job), (lang, key)
         relay.shutdown()
     print("PASS: an admission whose Redis reply was lost is accepted and published once on every API")
 
