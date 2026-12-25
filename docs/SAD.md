@@ -3,12 +3,12 @@
 | 항목 | 내용 |
 |---|---|
 | 문서 ID | YTF-SAD-001 |
-| 버전 | 3.1.0 |
+| 버전 | 3.2.0 |
 | 기준 표준 | ISO/IEC/IEEE 42010:2022 |
 | 작성일 | 2026-11-07 (현행화 판) |
 | 최종 수정일 | 2026-12-25 |
 | 상태 | Active — 사용자 승인 여부를 뜻하지 않음 |
-| 대상 커밋 | `0847c9d` |
+| 대상 커밋 | `c6852ba` |
 
 ## 1. 범위와 관점
 
@@ -51,7 +51,7 @@ flowchart LR
 
 세 API는 [계약 A-1](API.md#a-1-post-apiv1jobs)에 따라 본문·필드·선택적 재요청 키를 검사합니다. Python은 본문을 수신하는 동안 UTF-8 디코더의 상태를 유지해 유효한 문자 중간에서 청크가 나뉘어도 허용하고, 잘못된 바이트열은 400으로 거부합니다(`Interface/python/src/app/main.py:38`·`:51`). 파일명은 기본 태스크의 출력 접미사를 포함한 UTF-8 바이트 수로 제한합니다. REST 시간 제한은 정수 값이면 정수로 발행합니다. 입력 검증 위치는 Go `Interface/golang/internal/http/handlers/jobs.go:47`, Python `Interface/python/src/app/schemas/jobs.py:23`·`Interface/python/src/app/api/routes.py:36`, JS `Interface/js/src/jobs/dto/create-job.dto.ts:35`·`Interface/js/src/jobs/jobs.controller.ts:27`입니다.
 
-1. API는 작업 ID와 업로드 URL을 생성하고 Redis에서 `queued`, 계약 B 본문을 담은 발행 대기, 다음 시도 시각과 선택적 재요청 기록을 원자적으로 예약합니다. 같은 `Idempotency-Key`가 이미 있으면 원래 요청과 비교해 응답을 재사용하거나 409를 반환합니다. 구현은 Go `Interface/golang/internal/repository/redisrepo/redisrepo.go:87`, Python `Interface/python/src/app/repositories/redis_repo.py:74`, JS `Interface/js/src/infra/redis.service.ts:99`입니다.
+1. API는 작업 ID와 업로드 URL을 생성하고 Redis에서 `queued`, 계약 B 본문을 담은 발행 대기, 다음 시도 시각과 선택적 재요청 기록을 원자적으로 예약합니다. 같은 `Idempotency-Key`가 이미 있으면 원래 요청과 비교해 응답을 재사용하거나 409를 반환합니다. 구현은 Go `Interface/golang/internal/repository/redisrepo/redisrepo.go:90`, Python `Interface/python/src/app/repositories/redis_repo.py:76`, JS `Interface/js/src/infra/redis.service.ts:99`입니다.
 2. 입력이 없으면 API가 즉시 발행을 시도합니다. SDK가 성공하고 응답에 비어 있지 않은 `MessageId`가 있으면 대기 기록을 제거합니다. 응답이 손상됐거나 200에서 ID가 누락된 경우, 4xx에서 서비스 오류 코드를 확인할 수 없는 경우에는 발행 대기를 유지합니다. 발행 거절이 확정되면 원래 대기와 최초 상태가 모두 유지된 경우에만 `failed`로 전환하고 해당 재요청 키를 해제합니다. 거절을 반영한 경우에만 500 `create_failed`를 반환합니다. 워커의 선완료나 결과 불명 시에는 202와 작업 ID를 반환합니다.
 3. 입력이 있으면 API가 202와 PUT URL을 반환합니다. 워커의 `JobDispatcher`는 Redis 정렬 집합에서 다음 작업 한 건을 선점합니다. `input_keys`(`Main/JobDispatcher.cpp:51`)로 작업 ID와 설정 버킷, 입력·출력 경로를 확인한 후 `inputs_ready`(`:117`)로 각 객체의 존재와 도착 시각을 검사합니다. 누락되거나 S3 조회가 실패한 작업은 다음 확인 시각만 예약하므로 준비된 작업이 먼저 발행될 수 있습니다. 최초 발행 복구는 §3.4를 따릅니다.
 
@@ -133,7 +133,7 @@ API는 진행 중인 HTTP 요청을 정리한 뒤 인프라 연결을 해제합�
 
 Redis 시간 제한은 모두 양의 `int` 범위 정수입니다. 한 번의 시도 예산은 연결 시간에 명령 시간 2회분을 더합니다. DB가 0이 아니면 `SELECT` 1회분을 더합니다. 기동 예산이 한 번의 시도보다 짧으면 기동을 거부합니다. 재시도 시점에 한 번의 예산이 남지 않으면 중단합니다(`Main/Configurations.cpp:93`·`:225`, `Main/TaskForgeWorker.cpp:358`). 소켓 제한은 DNS 조회와 바이트가 계속 도착하는 전송을 포함한 절대 시간 상한을 보장하지 않습니다.
 
-API의 Redis 명령은 2초로 제한합니다. JS는 2초 동안 응답이 없는 연결을 버리고 다시 연결합니다. 끊긴 연결에서 응답을 받지 못한 명령은 다시 연결한 뒤 보내지만, 기한이 지난 명령은 보내지 않습니다. Redis가 같은 접수를 이미 저장했다면 JS는 다시 보낸 접수를 충돌이 아니라 성공으로 처리합니다(`Interface/js/src/infra/redis.service.ts:82`·`:54`·`:20`). 연결이 끊긴 동안 도착한 접수는 연결을 확인한 뒤에 보냅니다(`:102`). 따라서 500으로 답할 때까지 보내지 못한 접수는 복구 후 실행되지 않습니다. Redis가 명령을 받은 뒤 응답만 늦은 경우에는 등록될 수 있으므로, 500을 받은 클라이언트는 같은 `Idempotency-Key`로 다시 요청해 확인합니다. Go와 Python은 라이브러리가 다시 보낸 접수를 충돌로 판정해 500으로 답할 수 있습니다([후속 검토](task_list.md#그-밖의-검토-항목)). Python은 Redis 연결 100개를 모두 사용하면 도착한 순서대로 2초까지 기다리고, SQS 발행에는 다른 작업과 분리된 스레드 40개를 사용합니다(`Interface/python/src/app/repositories/redis_repo.py:68`, `Interface/python/src/app/services/job_service.py:20`). 발행 스레드를 5초 안에 얻지 못하면 결과 불명으로 처리해 워커가 이어서 발행합니다.
+API의 Redis 명령은 2초로 제한합니다. 세 언어의 클라이언트 라이브러리는 응답을 받기 전에 연결이 끊긴 명령을 다시 보냅니다. 저장된 발행 대기 문서가 보낸 내용과 같으면 자신의 접수이므로 충돌이 아니라 성공으로 처리합니다(`Interface/golang/internal/repository/redisrepo/redisrepo.go:54`, `Interface/python/src/app/repositories/redis_repo.py:20`, `Interface/js/src/infra/redis.service.ts:20`). JS는 2초 동안 응답이 없는 연결을 버리고 다시 연결하며, 기한이 지난 명령은 보내지 않습니다(`:82`·`:54`). 연결이 끊긴 동안 도착한 접수는 연결을 확인한 뒤에 보냅니다(`:102`). 따라서 500으로 답할 때까지 보내지 못한 접수는 복구 후 실행되지 않습니다. Redis가 접수를 저장했어도 응답이 2초를 넘기거나 재시도 횟수 안에 응답을 받지 못하면 세 API 모두 500으로 답할 수 있습니다. 500을 받은 클라이언트는 같은 `Idempotency-Key`로 다시 요청해 확인합니다. Python은 Redis 연결 100개를 모두 사용하면 도착한 순서대로 2초까지 기다리고, SQS 발행에는 다른 작업과 분리된 스레드 40개를 사용합니다(`Interface/python/src/app/repositories/redis_repo.py:70`, `Interface/python/src/app/services/job_service.py:20`). 발행 스레드를 5초 안에 얻지 못하면 결과 불명으로 처리해 워커가 이어서 발행합니다.
 
 `make_client_config`(`Main/TaskForgeWorker.cpp:443`)는 중복 송신과 중첩 재시도를 줄이기 위해 SDK 내부 재시도를 0으로 설정합니다. `connect_aws_service`(`:463`)가 클라이언트를 한 번 생성하며 실제 서비스 가용성은 요청 시점에 확인합니다. SQS 첫 수신 오류부터 CppToolkit이 지수 백오프와 ±10% 지터를 사용합니다(`.CppToolkit/AWSService/AWSSQSConsumer.cpp:103`·`:114`). S3 입력 조회와 발행 재시도는 각각 §3.3·§3.4를 따릅니다.
 
@@ -193,3 +193,4 @@ Go는 `slog` JSON 핸들러, Python은 `logging`, JS는 NestJS `Logger`, 워커�
 | 2.2.0 | 2026-12-23 | 상태·카탈로그 조회와 운영 제약, 입력 검증·예약 키·종결 상태 보존과 파일 처리·DLQ 실패 경로, ADR-14 반영 |
 | 3.0.0 | 2026-12-23 | ADR-15–19의 대안과 결정, 발행 확인과 대기·실행 임대·완료 복구, 시간 예산과 전환 절차 명시 |
 | 3.1.0 | 2026-12-25 | ADR-20·21과 파일 스트리밍·정체 제한, 제공할 수 없는 출력과 완료 기록의 종결, 발행 기록 분리, API의 연결·종료 제한, 컨테이너 파일 제한 반영 |
+| 3.2.0 | 2026-12-25 | 연결이 끊겨 다시 보낸 접수를 세 API가 같은 방법으로 처리하는 내용과 남은 500의 조건 반영 |

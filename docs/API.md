@@ -3,12 +3,12 @@
 | 항목 | 내용 |
 |---|---|
 | 문서 ID | YTF-API-001 |
-| 버전 | 3.1.0 |
+| 버전 | 3.2.0 |
 | 기준 표준 | ISO/IEC/IEEE 29148:2018 |
 | 작성일 | 2026-11-07 (현행화 판) |
 | 최종 수정일 | 2026-12-25 |
 | 상태 | Active — 사용자 승인 여부를 뜻하지 않음 |
-| 대상 커밋 | `0847c9d` |
+| 대상 커밋 | `c6852ba` |
 
 이 문서는 REST(계약 A), SQS(계약 B), Redis(계약 C)의 기준입니다. Go 1.24+·Python 3.11+·TypeScript의 구현 편차와 결함은 계약과 구분해 기록합니다. 구조는 [SAD](SAD.md), 테스트는 [STP](STP.md)를 참조합니다.
 
@@ -58,7 +58,7 @@
 - 같은 Redis에 기록이 남아 있는 동안 세 API 중 어느 곳에 보내도 태스크명, 인자와 파일명 각각의 순서·값, 시간 제한이 일치하면 원래의 202 응답 데이터를 반환합니다. 생략한 배열은 빈 배열과, 생략한 시간 제한은 `null`과 동일합니다. 파일 내용은 비교하지 않습니다.
 - 재요청은 서명·업로드 기한이나 저장 기간을 연장하지 않습니다. URL이 만료되었더라도 원래 URL을 반환할 수 있습니다. 키 만료 후에는 새 작업이 접수될 수 있습니다. [계약 C-3](#c-3-접수와-발행을-위한-내부-키)의 보관 기간을 따릅니다.
 - SQS의 거절과 최초 실패 기록이 모두 확인되면 키를 해제합니다. 이 경우 다시 보내면 새 작업을 만듭니다. 응답 유실이나 예약 기록 결과가 불확실한 경우 원래의 키로 같은 요청을 재시도합니다.
-- Redis가 접수를 저장한 직후 연결이 끊겨 API가 같은 접수를 다시 보낸 경우, JS는 202로 답합니다. Go와 Python은 키가 없으면 500으로 답하지만 작업은 저장되어 실행될 수 있습니다.
+- Redis가 접수를 저장한 뒤 응답 전에 연결이 끊기면 API는 같은 접수를 다시 보내고 202로 답합니다. 응답이 2초를 넘기거나 재시도 횟수 안에 응답을 받지 못하면 500으로 답하며, 이때 작업은 저장되어 실행될 수 있습니다.
 
 오류 응답은 `{success:false,error:{code,message}}` 형식입니다.
 
@@ -131,7 +131,7 @@ AWS SDK는 요청 경로의 빈 구간, `.`, `..`을 정리하므로 이런 키�
 - 입력이 없으면 API가 SDK 내부 재시도 없이 한 번 보냅니다. 발행 결과가 불명확하면 접수 20초 후부터 워커가 복구합니다.
   - API는 HTTP 4xx 중 SQS 서비스 오류 코드를 식별할 수 있고 일시적 오류가 아닌 경우에만 거절로 판정합니다. HTTP 408·429와 HTTP 400의 `RequestTimeout`·`RequestThrottled`·`KmsThrottled` 등은 복구 대상입니다.
   - HTTP 400 `{}`처럼 서비스 오류 코드가 없으면 발행 대기를 유지합니다. SDK가 빈 문자열, `Unknown`, `UnknownError` 또는 HTTP 상태 번호 자체를 오류 코드로 반환한 경우도 같습니다. `MessageId`가 없는 HTTP 200, 손상된 200·400 응답과 502도 결과 불명으로 처리합니다.
-  - 오류 분류는 [SQS SendMessage](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/APIReference/API_SendMessage.html)와 [AWS 오류 분류](https://docs.aws.amazon.com/sdkref/latest/guide/feature-retry-behavior.html)를 참고합니다. 오류 코드 누락 시나리오는 `Tests/dispatch_probe.py:56`·`:283`에서 재현합니다.
+  - 오류 분류는 [SQS SendMessage](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/APIReference/API_SendMessage.html)와 [AWS 오류 분류](https://docs.aws.amazon.com/sdkref/latest/guide/feature-retry-behavior.html)를 참고합니다. 오류 코드 누락 시나리오는 `Tests/dispatch_probe.py:60`·`:312`에서 재현합니다.
 - 입력이 있으면 워커가 각 S3 객체의 `LastModified`를 업로드 기한과 초 단위로 비교합니다. 모두 기한 이내여야 합니다. 누락·지각은 기한까지 약 1초 간격으로 재확인하고 기한이 지나면 `upload expired`로 종결합니다. 일시적 조회 오류는 약 5초 후 다시 확인하며 기한을 120초 넘긴 뒤에도 확인할 수 없으면 `cannot verify S3 inputs before expiry`로 종결합니다. 두 경우 모두 해당 작업의 선언된 입력 키만 삭제하며, 삭제에 실패하면 정리 기록을 유지하고 5분 뒤 다시 시도합니다.
 - 최초 발행 시한은 입력이 없으면 접수 시각, 있으면 준비 확인 시각부터 120초입니다. 워커는 본문·그룹·중복 제거 ID를 유지하고 송신 실패 시 기본 1·2·4·8초에 0–50% 지터를 더해 재시도합니다. 이후 기본 간격은 8초입니다. 시한이 지나도 여전히 발행 대기가 남아 있고 작업이 진행되지 않았으면 워커가 `queue delivery unconfirmed`로 실패를 기록합니다. 실제 판정은 워커와 저장소가 가용할 때 이루어집니다. 업로드·발행 대기는 실행 재시도 횟수에 포함하지 않습니다.
 - 버킷이나 입력 경로가 워커 설정과 다른 대기 기록은 발행하지 않습니다. 설정이 다른 워커가 처리할 수 있도록 기다린 뒤 `invalid dispatch …` 사유로 `failed`를 기록합니다. 업로드를 기다리는 작업이면 업로드 기한에서 120초가 지날 때까지, 그 밖에는 발행 시한까지 기다립니다. 손상되어 기한을 읽을 수 없는 기록은 확인하는 즉시 종결합니다. 선언된 입력을 신뢰할 수 없으므로 객체는 삭제하지 않습니다.
@@ -216,7 +216,7 @@ AWS SDK는 요청 경로의 빈 구간, `.`, `..`을 정리하므로 이런 키�
 | 키 | 값·처리 |
 |---|---|
 | `taskforge:request:{key}` | 정규화한 UUID v4 키로 조회합니다. `task_name`, `arguments`, `filenames`, `timeout_sec`(미지정 0)과 최초 202의 `data`인 `result`를 보관합니다. 최초 거절을 확정한 경우에만 동일한 값을 확인하고 삭제합니다. |
-| `taskforge:pending:{job_id}` | 계약 B의 JSON 문자열 `body`, `group_id`, 초 단위 Unix 시각 `upload_until`·`publish_until`을 기록합니다. 비활성 기한은 0입니다. 워커가 송신 시도 횟수 `attempts` 또는 정리 표시 `cleanup`을 추가합니다. |
+| `taskforge:pending:{job_id}` | 계약 B의 JSON 문자열 `body`, `group_id`, 초 단위 Unix 시각 `upload_until`·`publish_until`을 기록합니다. 비활성 기한은 0입니다. 워커가 송신 시도 횟수 `attempts` 또는 정리 표시 `cleanup`을 추가합니다. API가 보낸 접수의 내용이 이 값과 같으면 이미 저장한 자신의 접수로 보고 성공으로 처리합니다. |
 | `taskforge:dispatch` | 정렬 집합의 멤버는 작업 ID, 점수는 다음 확인 또는 선점 만료 시각(Unix 밀리초)입니다. 워커는 30초간 선점하고 입력 조회 도중 남은 시간이 15초 이하면 연장합니다. 점수·대기 원문을 비교하여 갱신합니다. |
 | `taskforge:lease:{job_id}` | 워커가 `running` 전이와 함께 발급하는 실행 소유 토큰입니다. TTL은 `default_timeout_sec + 60`초(기본 90초)입니다. 파일 처리 중 주기적으로, 실행 직전에 강제로 소유권을 확인·갱신합니다. |
 | `taskforge:healthcheck` | 워커 기동 시 쓰기 점검용 `ok`, TTL 5초입니다. |
@@ -225,7 +225,7 @@ AWS SDK는 요청 경로의 빈 구간, `.`, `..`을 정리하므로 이런 키�
 
 발행 대기와 정렬 집합 항목은 별도 TTL을 두지 않습니다. 발행 확인, 실행 선점, 실패 종결 또는 만료 입력 정리 후 제거합니다. 워커가 장기 중단되면 재가동 전에 대기 건수와 데이터 보존 상태를 확인합니다.
 
-근거는 `Interface/golang/internal/repository/redisrepo/redisrepo.go:87`, `Interface/python/src/app/repositories/redis_repo.py:74`, `Interface/js/src/infra/redis.service.ts:99`, `Main/JobDispatcher.cpp:168`, `Main/JobState.cpp:14`·`:166`입니다.
+근거는 `Interface/golang/internal/repository/redisrepo/redisrepo.go:90`, `Interface/python/src/app/repositories/redis_repo.py:76`, `Interface/js/src/infra/redis.service.ts:99`, `Main/JobDispatcher.cpp:168`, `Main/JobState.cpp:14`·`:166`입니다.
 
 ## 변경 이력
 
@@ -237,3 +237,4 @@ AWS SDK는 요청 경로의 빈 구간, `.`, `..`을 정리하므로 이런 키�
 | 2.2.0 | 2026-12-23 | 입력 거부 조건과 구현별 경계, 예약 키·종결 상태 보호, 파일 저장 확인과 재시도 범위 반영 |
 | 3.0.0 | 2026-12-23 | 입력 상한과 UTF-8 검증, 선택적 재요청 키, 업로드 확인·발행 판정과 복구, 실행 임대·완료 기록과 비공개 Redis 키 계약 추가 |
 | 3.1.0 | 2026-12-25 | 결과 파일 조건, S3 키의 경로 구간, SQS가 거절하는 문자의 변환, 처리할 수 없는 발행 기록의 종결, `/healthz` 필드와 구현별 오류 응답 차이 명시 |
+| 3.2.0 | 2026-12-25 | 연결이 끊겨 다시 보낸 접수에 세 API가 같은 응답을 하도록 맞춘 내용 반영 |
