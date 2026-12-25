@@ -15,7 +15,9 @@ _OPERATION_TIMEOUT_SEC = 2.0
 _MAX_CONNECTIONS = 100
 
 
+# redis-py는 응답을 받기 전에 연결이 끊긴 접수를 다시 보낸다. 이미 저장된 자신의 접수는 충돌이 아니라 성공으로 답한다.
 _RESERVE = """
+if redis.call('GET', KEYS[2]) == ARGV[3] then return '' end
 if KEYS[4] then
     local prior = redis.call('GET', KEYS[4])
     if prior == '' then return redis.error_reply('invalid stored response') end
