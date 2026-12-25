@@ -22,22 +22,6 @@ for connection in connections:
 print("sent", flush=True)
 time.sleep(60)
 """
-RESENT_ADMISSION = """
-const { ConfigService } = require('@nestjs/config');
-const { RedisService } = require('./dist/infra/redis.service');
-const redis = new RedisService(new ConfigService({ redisHost: process.env.REDIS_HOST, redisPort: 6379, redisDb: 0 }));
-(async () => {
-  for (const requestKey of ['', 'taskforge:request:resent']) {
-    const job = {
-      jobId: `resent${requestKey.length}`, status: '{}', pending: '{"resent":true}',
-      ttl: 60, dueMs: Date.now() + 60000, requestKey, replay: '{}',
-    };
-    const answers = [await redis.reserve(job), await redis.reserve(job), await redis.finish(job, '')];
-    if (JSON.stringify(answers) !== '["","",true]') throw new Error(JSON.stringify(answers));
-  }
-  await redis.onApplicationShutdown();
-})().catch((error) => { console.error(String(error)); process.exit(1); });
-"""
 
 
 def main() -> None:
@@ -91,21 +75,23 @@ def main() -> None:
         wait_for(lambda: "TaskForgeWorker started" in docker("logs", worker), "test worker")
 
         env = ["-e", "AWS_ACCESS_KEY_ID=test", "-e", "AWS_SECRET_ACCESS_KEY=test", "-e", "AWS_DEFAULT_REGION=us-east-1"]
-        for lang, port in IMAGES.items():
+        # 이름이 -relayed로 끝나는 API는 dispatch_probe.py의 중계기를 거쳐 Redis에 연결합니다.
+        apis = [(lang, lang, redis) for lang in IMAGES] + [(f"{lang}-relayed", lang, probe) for lang in IMAGES]
+        for name, lang, redis_host in apis:
             variables = [
-                f"REDIS_ADDR={redis}:6379",
-                f"REDIS_HOST={redis}",
+                f"REDIS_ADDR={redis_host}:6379",
+                f"REDIS_HOST={redis_host}",
                 f"S3_BUCKET={prefix}",
                 "S3_PRESIGN_TTL=45s",
                 "S3_PRESIGN_TTL_SEC=45",
                 f"AWS_ENDPOINT_URL=http://{probe}:4566",
                 f"SQS_REQUEST_QUEUE_URL={queue.replace(LOCALSTACK, probe)}",
-                f"HTTP_ADDR=:{port}",
-                f"HTTP_PORT={port}",
+                f"HTTP_ADDR=:{IMAGES[lang]}",
+                f"HTTP_PORT={IMAGES[lang]}",
                 "AWS_REGION=us-east-1",
             ]
             run(
-                f"{prefix}-{lang}",
+                f"{prefix}-{name}",
                 f"taskforge-api-{lang}:latest",
                 *env,
                 *[item for var in variables for item in ("-e", var)],
@@ -142,10 +128,6 @@ def main() -> None:
                     assert logs.count(f"dispatch [{job}] sent attempts=") == 1
                     assert logs.count(f"job [{job}] done:") == 1
             print("PASS: worker dispatch and task completion counts")
-
-            # ioredis는 연결을 바꾸면 응답을 받지 못한 접수를 다시 보내므로, 같은 접수가 두 번 도착해도 성공해야 합니다.
-            docker("exec", f"{prefix}-js", "node", "-e", RESENT_ADMISSION)
-            print("PASS: js: an admission resent after a reconnect does not collide with itself")
 
             # 본문을 보내다 멈춘 클라이언트가 있어도 유예 시간 안에 스스로 종료해야 합니다.
             hosts = [(f"{prefix}-{lang}", port) for lang, port in IMAGES.items()]

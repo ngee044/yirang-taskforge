@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import http.client
 import json
+import re
+import select
 import socket
 import sys
 import threading
@@ -12,6 +14,7 @@ import uuid
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from socketserver import BaseRequestHandler, ThreadingTCPServer
 from urllib.parse import urlsplit
 
 import boto3
@@ -25,6 +28,7 @@ sqs = boto3.client("sqs", endpoint_url=endpoint)
 s3 = boto3.client("s3", endpoint_url=endpoint)
 wire_url = queue_url.replace(".fifo", "-wire.fifo")
 calls: list[str] = []
+admissions: list[str] = []
 
 
 def wait(check: Callable[[], bool], description: str, timeout: float = 25) -> None:
@@ -95,9 +99,34 @@ class QueueEndpoint(BaseHTTPRequestHandler):
         pass
 
 
+class RedisRelay(BaseRequestHandler):
+    """접수마다 Redis의 첫 응답을 API에 전달하지 않고 연결을 끊습니다. 나머지는 그대로 전달합니다."""
+
+    def handle(self) -> None:
+        with socket.create_connection((f"{prefix}-redis", 6379)) as upstream:
+            request = b""
+            while True:
+                for side in select.select([self.request, upstream], [], [])[0]:
+                    data = side.recv(65536)
+                    if not data:
+                        return
+                    if side is self.request:
+                        request += data
+                        upstream.sendall(data)
+                        continue
+                    # 접수와 확정은 키가 같으므로 스크립트 본문으로 구별합니다. 응답이 왔다면 접수는 이미 저장됐습니다.
+                    if b"job id collision" in request:
+                        job = re.search(rb"taskforge:pending:([0-9a-f-]{36})", request)[1].decode()
+                        admissions.append(job)
+                        if admissions.count(job) == 1:
+                            return
+                    request = b""
+                    self.request.sendall(data)
+
+
 def ready(lang: str) -> bool:
     try:
-        conn = http.client.HTTPConnection(f"{prefix}-{lang}", ports[lang], timeout=2)
+        conn = http.client.HTTPConnection(f"{prefix}-{lang}", ports[lang.removesuffix("-relayed")], timeout=2)
         conn.request("GET", "/healthz")
         return conn.getresponse().status == 200
     except OSError:
@@ -120,7 +149,7 @@ def post(
     headers = {"content-type": content_type}
     if key:
         headers["Idempotency-Key"] = key
-    conn = http.client.HTTPConnection(f"{prefix}-{lang}", ports[lang], timeout=12)
+    conn = http.client.HTTPConnection(f"{prefix}-{lang}", ports[lang.removesuffix("-relayed")], timeout=12)
     try:
         conn.request(
             "POST", "/api/v1/jobs", [body[:15], body[15:]] if chunked else body, headers, encode_chunked=chunked
@@ -439,6 +468,21 @@ def invalid_dispatch() -> None:
     print("PASS: unusable dispatch records expire without touching their inputs or delaying other jobs")
 
 
+def lost_replies() -> None:
+    """접수를 저장한 Redis의 응답이 유실되면 API가 다시 보낸 접수도 같은 작업으로 처리해야 합니다."""
+    with ThreadingTCPServer(("0.0.0.0", 6379), RedisRelay) as relay:
+        # API가 연결을 계속 유지하므로, 끝날 때 연결마다 만든 스레드를 기다리지 않습니다.
+        relay.daemon_threads = True
+        threading.Thread(target=relay.serve_forever, daemon=True).start()
+        for lang in ports:
+            for key in ("", str(uuid.uuid4())):
+                job = post(f"{lang}-relayed", {"task_name": "success"}, key=key)["job_id"]
+                assert admissions.count(job) == 2, (lang, key, admissions.count(job))
+                assert calls.count(job) == 1 and not db.exists("taskforge:pending:" + job), (lang, key)
+        relay.shutdown()
+    print("PASS: an admission whose Redis reply was lost is accepted and published once on every API")
+
+
 def burst() -> None:
     """Redis 연결 수보다 많은 요청이 한꺼번에 와도 기다릴 뿐 실패하지 않아야 합니다."""
     count = 300
@@ -472,7 +516,7 @@ def unfinished_body() -> None:
 
 
 def main() -> None:
-    for lang in ports:
+    for lang in (*ports, *(f"{lang}-relayed" for lang in ports)):
         wait(lambda lang=lang: ready(lang), f"API {lang}")
     with ThreadingHTTPServer(("0.0.0.0", 4566), QueueEndpoint) as proxy:
         thread = threading.Thread(target=proxy.serve_forever, daemon=True)
@@ -487,6 +531,7 @@ def main() -> None:
             uploads()
             expired_dispatch()
             invalid_dispatch()
+            lost_replies()
             unfinished.result()
         finally:
             background.shutdown()
