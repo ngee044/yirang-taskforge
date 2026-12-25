@@ -48,7 +48,10 @@ func (r *Repository) Get(ctx context.Context, key string) (string, bool, error) 
 	return value, true, nil
 }
 
+// go-redis resends a command when the connection drops before the reply arrives.
+// An admission that is already stored succeeds again instead of colliding with itself.
 const reserveScript = `
+if redis.call('GET', KEYS[2]) == ARGV[3] then return '' end
 if KEYS[4] then
     local prior = redis.call('GET', KEYS[4])
     if prior == '' then return redis.error_reply('invalid stored response') end
