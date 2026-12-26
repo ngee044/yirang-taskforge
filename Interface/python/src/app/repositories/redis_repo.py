@@ -64,6 +64,9 @@ class RedisRepository:
             socket_connect_timeout=2,
             socket_timeout=2,
             max_connections=_MAX_CONNECTIONS,
+            # 새 연결의 HELLO와 CLIENT SETINFO 왕복도 첫 호출의 기한을 쓰므로 보내지 않는다
+            protocol=2,
+            driver_info=None,
         )
         # 기본 풀은 연결을 모두 쓰면 기다리지 않고 바로 실패한다. BlockingConnectionPool은 먼저 기다린 호출보다
         # 새 호출에 연결을 줄 수 있어 과부하에서 기한을 넘기므로, 도착한 순서대로 기다리게 한다.

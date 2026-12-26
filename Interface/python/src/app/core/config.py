@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 
+from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -30,6 +31,12 @@ class Settings(BaseSettings):
 
     log_level: str = "info"
 
+    @field_validator("sqs_message_group_id")
+    @classmethod
+    def default_group_id(cls, value: str) -> str:
+        # 빈 그룹 ID로는 기동해도 발행이 모두 실패하므로 기본값을 쓴다
+        return value or "request"
+
     def validate_required(self) -> None:
         """필수값이 없으면 부트 시점에 즉시 실패한다."""
         if not self.sqs_request_queue_url:
@@ -38,6 +45,8 @@ class Settings(BaseSettings):
             raise ValueError("S3_PRESIGN_TTL_SEC must be 1..604800")
         if self.redis_ttl_sec < 0:
             raise ValueError("REDIS_TTL_SEC must be non-negative")
+        if self.redis_db < 0:
+            raise ValueError("REDIS_DB must be non-negative")
         if not self.s3_bucket:
             raise ValueError("S3_BUCKET is required")
 
