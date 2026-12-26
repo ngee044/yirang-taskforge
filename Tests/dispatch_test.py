@@ -15,11 +15,20 @@ LOCALSTACK = "taskforge-localstack"
 IMAGES = {"go": 8080, "python": 8081, "js": 8082}
 HALF_REQUEST = """
 import socket, time
-connections = [socket.create_connection(host) for host in {hosts}]
-for connection in connections:
+hosts = {hosts}
+stalled, active = ([socket.create_connection(host) for host in hosts] for _ in range(2))
+for connection in stalled + active:
     connection.sendall(b"POST /api/v1/jobs HTTP/1.1\\r\\nHost: x\\r\\nContent-Type: application/json\\r\\n")
     connection.sendall(b"Content-Length: 40\\r\\n\\r\\n{{")
 print("sent", flush=True)
+for host, connection in zip(hosts, active):
+    try:  # 새 연결이 거절되면 API가 종료 신호를 처리한 뒤다.
+        while True:
+            socket.create_connection(host, 1).close()
+            time.sleep(0.05)
+    except OSError:
+        connection.sendall(b" " * 38 + b"}}")
+    print(host[0], "closed" if b"connection: close" in connection.recv(65536).lower() else "kept", flush=True)
 time.sleep(60)
 """
 
@@ -136,7 +145,10 @@ def main() -> None:
             docker("stop", "-t", "9", *(host for host, _ in hosts))
             codes = {host: json.loads(docker("inspect", host))[0]["State"]["ExitCode"] for host, _ in hosts}
             assert 137 not in codes.values(), codes
-            print("PASS: APIs stop within the grace period while a request body is stalled")
+            # 종료 전에 시작한 요청도 응답을 받고, 그 연결로 다음 요청을 보내지 않도록 안내받아야 합니다.
+            answers = docker("logs", client)
+            assert answers.count(" closed") == len(hosts), answers
+            print("PASS: APIs answer requests in progress, then stop within the grace period despite a stalled body")
         except BaseException:
             for container in (worker, *(f"{prefix}-{name}" for name, _, _ in apis)):
                 print(f"--- {container}", docker("logs", "--tail", "60", container), sep="\n")

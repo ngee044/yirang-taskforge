@@ -67,7 +67,7 @@ def main() -> None:
         attributes = response["Attributes"]
         return int(attributes["ApproximateNumberOfMessages"]) + int(attributes["ApproximateNumberOfMessagesNotVisible"])
 
-    def send(job_id: str, task_name: str | None, **fields: object) -> None:
+    def send(job_id: str, task_name: str | None, group: str = "recovery", **fields: object) -> None:
         message: dict[str, object] = {
             "job_id": job_id,
             "mode": "execute",
@@ -85,7 +85,7 @@ def main() -> None:
             "--message-body",
             json.dumps(message),
             "--message-group-id",
-            "recovery",
+            group,
             "--message-deduplication-id",
             str(uuid.uuid4()),
         )
@@ -121,6 +121,7 @@ def main() -> None:
             "nested": 'mkdir "$2/sub"; echo x > "$2/sub/c.txt"; chmod 555 "$2/sub"',
             "links": 'cd "$2"; echo x > a.txt; ln -s a.txt b.txt; mkdir "empty\nline"',
             "leave": "sleep 300 &",
+            "full": 'head -c 2097152 /dev/zero > "$2/big.bin"',
             "flaky": 'if [ -e /app/dlq/flaky ]; then printf %s "$3"; else touch /app/dlq/flaky; echo first; exit 5; fi',
         }
         for name, body in tasks.items():
@@ -145,6 +146,7 @@ def main() -> None:
                 {"name": "success", "executable": "/bin/true", "description": "test"},
                 {"name": "incomplete", "executable": "/app/config/incomplete.sh", "description": "test"},
                 {"name": "count", "executable": "/app/config/count.sh", "description": "test"},
+                {"name": "absent", "executable": "tasks/absent.sh", "description": "test"},
                 *({"name": name, "executable": f"/app/config/{name}.sh", "description": "test"} for name in tasks),
             ],
             "write_file_log": 0,
@@ -156,15 +158,18 @@ def main() -> None:
         config_path = path / "task_forge_worker_configurations.json"
         config_path.write_text(json.dumps(configuration), encoding="utf-8")
         config_path.chmod(0o644)
-        no_queue = path / "no-queue"
-        no_queue.mkdir()
-        no_queue.chmod(0o755)
-        no_queue_config = no_queue / config_path.name
-        no_queue_config.write_text(
-            json.dumps(configuration | {"sqs_request_queue_url": queue_url.replace(queue_name, "missing.fifo")}),
-            encoding="utf-8",
-        )
-        no_queue_config.chmod(0o644)
+
+        def variant(name: str, **changes: object) -> Path:
+            folder = path / name
+            folder.mkdir()
+            folder.chmod(0o755)
+            changed = folder / config_path.name
+            changed.write_text(json.dumps(configuration | changes), encoding="utf-8")
+            changed.chmod(0o644)
+            return folder
+
+        no_queue = variant("no-queue", sqs_request_queue_url=queue_url.replace(queue_name, "missing.fifo"))
+        patient = variant("patient", sqs_wait_time_seconds=20, sqs_visibility_timeout=60)
 
         def start_worker(name: str, config: Path = path) -> None:
             docker(
@@ -215,6 +220,8 @@ def main() -> None:
                 lambda: "TaskForgeWorker started" in docker("logs", worker_name),
                 "worker startup",
             )
+            assert "task [absent] cannot be executed: /app/tasks/absent.sh" in docker("logs", worker_name)
+            print("PASS: a whitelist entry that cannot be executed is reported at startup")
 
             write_job = str(uuid.uuid4())
             redis("CONFIG", "SET", "min-replicas-to-write", "1")
@@ -329,7 +336,10 @@ def main() -> None:
                         if len(name) > 255:
                             assert "retry_count" not in result and "255 bytes" in str(result["failure_reason"])
                         else:
-                            assert result["retry_count"] == 4 and "cannot save input" in str(result["failure_reason"])
+                            assert result["retry_count"] == 4, result
+                            assert f"cannot save input [{key}]: no space left on device" in str(
+                                result["failure_reason"]
+                            )
                         assert "result_download_url" not in result
                     docker("exec", worker_name, "test", "!", "-e", f"{configuration['dlq_path']}/{file_job}.json")
                 finally:
@@ -380,6 +390,10 @@ def main() -> None:
                 result = document(job)
                 assert result["exit_code"] == exit_code and reason in result["failure_reason"], result
                 assert result["stdout_tail"] == ("detail\n" if task_name == "exit" else "")
+            full = str(uuid.uuid4())
+            send(full, "full", dlq_try_count=3)
+            wait_for(lambda: document(full).get("status") == "failed" and queue_size() == 0, "full disk")
+            assert "No space left on device" in str(document(full)["failure_reason"]), document(full)
             linked = str(uuid.uuid4())
             send(linked, "links")
             wait_for(lambda: document(linked).get("status") == "done" and queue_size() == 0, "links inside the job")
@@ -527,6 +541,28 @@ def main() -> None:
             wait_for(lambda: queue_size() == 0, "ACK after Redis pause")
             stop_worker(worker_name)
             print("PASS: normal SIGTERM exits cleanly")
+
+            docker("rm", peer)
+            start_worker(peer, patient)
+            wait_for(lambda: "TaskForgeWorker started" in docker("logs", peer), "worker with the default visibility")
+            kept, late = str(uuid.uuid4()), str(uuid.uuid4())
+            redis("LPUSH", kept, "wrong-type")
+            send(kept, "success", group="kept")
+            wait_for(lambda: f"cannot read job status [{kept}]" in docker("logs", peer), "message kept after a failure")
+            redis("DEL", kept)
+            time.sleep(3)  # 실패한 뒤 약 1초를 쉬고 시작하는 다음 롱폴을 기다립니다.
+            stopping = subprocess.Popen(["docker", "stop", "-t", "30", peer], stdout=subprocess.DEVNULL)
+            wait_for(lambda: "stopping" in docker("logs", peer), "SIGTERM during a long poll")
+            send(late, "success")
+            assert stopping.wait(40) == 0 and docker("wait", peer) == "0"
+            assert document(kept) == document(late) == {}, (document(kept), document(late))
+            start = time.monotonic()
+            docker("start", peer)
+            for job in (kept, late):
+                wait_for(lambda job=job: document(job).get("status") == "done", "message returned while stopping")
+            elapsed = time.monotonic() - start
+            assert elapsed < 30, elapsed  # 되돌리지 않으면 가시성 시간 60초를 기다립니다.
+            print(f"PASS: messages kept after a failure or received while stopping returned at once ({elapsed:.1f}s)")
         except BaseException:
             with suppress(subprocess.CalledProcessError):
                 print(docker("logs", worker_name))

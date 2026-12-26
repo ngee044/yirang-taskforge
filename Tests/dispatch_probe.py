@@ -444,6 +444,8 @@ def invalid_dispatch() -> None:
             stuck = [str(uuid.uuid4()) for _ in range(20)]
             for other in stuck:
                 store(int(time.time()) + 60, job=other)
+            db.delete("taskforge:pending:" + stuck[0])
+            db.lpush("taskforge:pending:" + stuck[0], "not a string")
             for _ in range(12):
                 # 키 없이 조회할 수 없는 SSE-C 객체는 HEAD가 400입니다.
                 other = post("go", with_files("sealed.txt"))["job_id"]
