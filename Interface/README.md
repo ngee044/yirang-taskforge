@@ -37,6 +37,8 @@ yirang-taskforge의 작업 접수/조회 API입니다. 세 구현은 [공통 계
 
 ## 공통 환경변수
 
+기본값을 사용하려면 변수를 빈 값으로 두지 말고 지정하지 않습니다. 빈 값은 Go에서만 모든 변수에 기본값을 적용하며, Python과 JS는 변수에 따라 기본값을 적용하거나, 기동에 실패하거나, 빈 값을 그대로 사용합니다.
+
 | 변수 | 기본값 | 설명 |
 |---|---|---|
 | `AWS_REGION` | `us-east-1` | |
@@ -46,7 +48,10 @@ yirang-taskforge의 작업 접수/조회 API입니다. 세 구현은 [공통 계
 | `SQS_REQUEST_QUEUE_URL` | — | **필수** (없으면 부트 실패) |
 | `SQS_MESSAGE_GROUP_ID` | `request` | FIFO 메시지 그룹 |
 | `REDIS_HOST` / `REDIS_PORT` | `127.0.0.1` / `6379` | Go는 `REDIS_ADDR=host:port`도 지원 |
-| 포트 | Go `HTTP_ADDR=:8080` · Python `HTTP_PORT=8081` · JS `HTTP_PORT=8082` | Python은 `app.main` 모듈을 직접 실행할 때만 `HTTP_PORT`를 적용합니다. Docker와 [루트 README](../README.md)의 Uvicorn 명령은 `--port 8081`을 지정합니다. |
+| `REDIS_DB` | `0` | 0 이상의 정수. 세 API와 워커 설정 `redis_db_index`가 같아야 합니다. 서버에 없는 번호이면 `/readyz`가 503이고 접수·조회가 실패합니다. |
+| `REDIS_PASSWORD` | (없음) | 워커에는 Redis 비밀번호 설정이 없으므로 인증이 필요한 Redis는 전체 시스템에서 사용할 수 없습니다. |
+| `LOG_LEVEL` | `info` | Go·Python만 적용합니다. |
+| 포트 | Go `HTTP_ADDR=:8080` · Python `HTTP_PORT=8081` · JS `HTTP_PORT=8082` | Python은 `app.main` 모듈을 직접 실행할 때만 `HTTP_HOST`(기본 `0.0.0.0`)와 `HTTP_PORT`를 적용합니다. Docker와 [루트 README](../README.md)의 Uvicorn 명령은 `--port 8081`을 지정합니다. |
 | presign TTL | Go `S3_PRESIGN_TTL=10m` · Python/JS `S3_PRESIGN_TTL_SEC=600` | 정수 초, 1–604,800 |
 | 상태 TTL | Go `REDIS_TTL=1h` · Python/JS `REDIS_TTL_SEC=3600` | 0이면 상태 무기한, 재요청 키 24시간. 양수이면 최초 접수 보관 기간은 업로드 기한과 발행 복구 여유 180초를 확보합니다. 워커가 갱신한 상태는 워커 TTL을 따릅니다. |
 
