@@ -169,9 +169,10 @@ func (h *JobsHandler) Get(c *gin.Context) {
 // validJobID requires the UUID form issued by contract A-1. A character-class check is not
 // enough: job status documents share the Redis keyspace with keys like "task_catalog", which
 // would pass any [A-Za-z0-9_-] filter and be returned as if it were a job document.
+// uuid.Parse also accepts the undashed, braced and URN forms, so the length is checked too.
 func validJobID(jobID string) bool {
 	_, err := uuid.Parse(jobID)
-	return err == nil
+	return err == nil && len(jobID) == 36
 }
 
 // encoding/json silently replaces unpaired surrogates. Inspect the escapes in

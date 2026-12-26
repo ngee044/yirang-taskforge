@@ -74,4 +74,24 @@ func TestCreateRejectsInvalidFields(t *testing.T) {
 	}
 }
 
+func TestValidJobID(t *testing.T) {
+	for _, tc := range []struct {
+		name, id string
+		want     bool
+	}{
+		{"canonical", "07519548-6bcf-4a3e-9f2e-1c9c26b40f11", true},
+		{"uppercase", "07519548-6BCF-4A3E-9F2E-1C9C26B40F11", true},
+		{"no hyphens", "075195486bcf4a3e9f2e1c9c26b40f11", false},
+		{"braces", "{07519548-6bcf-4a3e-9f2e-1c9c26b40f11}", false},
+		{"urn", "urn:uuid:07519548-6bcf-4a3e-9f2e-1c9c26b40f11", false},
+		{"reserved key", "task_catalog", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := validJobID(tc.id); got != tc.want {
+				t.Fatalf("validJobID(%q) = %v, want %v", tc.id, got, tc.want)
+			}
+		})
+	}
+}
+
 func intPtr(v float64) *float64 { return &v }
