@@ -229,8 +229,10 @@ namespace
 								 "long) sleep 4 ;;\n"
 								 "signal) kill -TERM $$; echo signal-was-blocked ;;\n"
 								 "leave) (sleep 1; echo survived > \"$2/left.txt\") & ;;\n"
-								 "link) echo visible; ln -sf \"$1/payload.txt\" \"$2/../swapped\" ;;\n"
-								 "pipe) echo visible; rm \"$2/../swapped\"; mkfifo \"$2/../swapped\" ;;\n"
+								 "reopen) echo 1; echo 2 > /dev/stderr; echo 3 >> /dev/stdout; echo 4 | tee /dev/stderr; echo 5 >&2 ;;\n"
+								 "large) awk 'BEGIN { for (i = 0; i < 100000; ++i) print i }' ;;\n"
+								 "detach) echo visible; bash -c 'set -m; sleep 3 &' ;;\n"
+								 "flood) yes ;;\n"
 								 "timeout) echo progress; (sleep 2; echo survived > \"$2/descendant.txt\") & wait ;;\n"
 								 "esac\n";
 		std::filesystem::permissions(script, std::filesystem::perms::owner_all);
@@ -243,10 +245,10 @@ namespace
 			payload += "界";
 		}
 		std::ofstream(inputs / "payload.txt") << payload;
-		auto normal = executor.execute(definition, { "ok" }, inputs, outputs, directory.path() / "stdout", 0, "task-id");
+		auto normal = executor.execute(definition, { "ok" }, inputs, outputs, 0, "task-id");
 		require(normal && normal.value().exit_code == 0, "normal task failed");
 		require(normal.value().stdout_tail == payload.substr(54), "UTF-8 tail boundary is invalid");
-		auto failure = executor.execute(definition, { "fail" }, inputs, outputs, directory.path() / "stdout", 0, "task-id");
+		auto failure = executor.execute(definition, { "fail" }, inputs, outputs, 0, "task-id");
 		require(failure && failure.value().exit_code == 7, "nonzero task exit was lost");
 
 		sigset_t signals;
@@ -254,40 +256,59 @@ namespace
 		sigemptyset(&signals);
 		sigaddset(&signals, SIGTERM);
 		require(pthread_sigmask(SIG_BLOCK, &signals, &previous) == 0, "cannot block test signal");
-		auto signaled = executor.execute(definition, { "signal" }, inputs, outputs, directory.path() / "stdout", 0, "task-id");
+		auto signaled = executor.execute(definition, { "signal" }, inputs, outputs, 0, "task-id");
 		require(pthread_sigmask(SIG_SETMASK, &previous, nullptr) == 0, "cannot restore test signal mask");
 		require(signaled && signaled.value().exit_code == 128 + SIGTERM && signaled.value().stdout_tail.empty(),
 				"worker signal mask leaked into task or the signal was reported as an exit code");
 
-		auto missing = executor.execute({ "missing", "tasks/missing.sh", "" }, {}, inputs, outputs, directory.path() / "stdout", 0, "task-id");
+		auto missing = executor.execute({ "missing", "tasks/missing.sh", "" }, {}, inputs, outputs, 0, "task-id");
 		require(!missing && missing.error().find('/') == std::string::npos, "missing executable exposed its path");
 		auto broken = directory.path() / "broken.sh";
 		std::ofstream(broken) << "#!/nonexistent\n";
 		std::filesystem::permissions(broken, std::filesystem::perms::owner_all);
-		auto unusable = executor.execute({ "broken", broken.string(), "" }, {}, inputs, outputs, directory.path() / "stdout", 0, "task-id");
+		auto unusable = executor.execute({ "broken", broken.string(), "" }, {}, inputs, outputs, 0, "task-id");
 		require(!unusable && unusable.error().find('/') == std::string::npos, "launch failure exposed a source path");
 
-		auto left = executor.execute(definition, { "leave" }, inputs, outputs, directory.path() / "stdout", 0, "task-id");
+		auto left = executor.execute(definition, { "leave" }, inputs, outputs, 0, "task-id");
 		require(left && left.value().exit_code == 0, "task with a background process failed");
 
-		for (const auto* replacement : { "link", "pipe" })
+		auto reopened = executor.execute(definition, { "reopen" }, inputs, outputs, 0, "task-id");
+		require(reopened && reopened.value().stdout_tail == "1\n2\n3\n4\n4\n5\n", "reopening the output by path lost or reordered it");
+		std::string numbers;
+		for (int number = 99000; number < 100000; ++number)
 		{
-			auto swapped = executor.execute(definition, { replacement }, inputs, outputs, directory.path() / "swapped", 0, "task-id");
-			require(swapped && swapped.value().stdout_tail == "visible\n", "stdout was read from a file that the task had swapped in");
-			std::filesystem::remove(directory.path() / "swapped");
+			numbers += std::to_string(number) + "\n";
 		}
+		auto printed = executor.execute(definition, { "large" }, inputs, outputs, 0, "task-id");
+		require(printed && printed.value().stdout_tail == numbers.substr(numbers.size() - 2048), "output larger than the pipe was not drained");
+		auto detach_started = std::chrono::steady_clock::now();
+		auto detached = executor.execute(definition, { "detach" }, inputs, outputs, 0, "task-id");
+		require(detached && detached.value().stdout_tail == "visible\n", "output was lost when a detached process kept it open");
+		require(std::chrono::steady_clock::now() - detach_started < std::chrono::seconds(2), "a detached process that kept the output open delayed the task");
+
+		TaskExecutor misconfigured({ definition,
+									 { "test", script.string(), "" },
+									 { "missing", "tasks/missing.sh", "" },
+									 { "directory", inputs.string(), "" },
+									 { "data", (inputs / "payload.txt").string(), "" } },
+								   directory.path().string(), 5);
+		require(executor.whitelist_warnings().empty() && misconfigured.whitelist_warnings().size() == 4, "unusable or duplicate whitelist entries were not reported");
 
 		TaskExecutor short_timeout({ definition }, directory.path().string(), 1);
 		auto started = std::chrono::steady_clock::now();
-		auto timed = short_timeout.execute(definition, { "timeout" }, inputs, outputs, directory.path() / "stdout", 30, "task-id");
+		auto timed = short_timeout.execute(definition, { "timeout" }, inputs, outputs, 30, "task-id");
 		require(!timed && timed.error().find("timed out after 1 seconds: progress") != std::string::npos, "timeout was not capped or lost the output so far");
 		require(std::chrono::steady_clock::now() - started < std::chrono::seconds(3), "timeout did not bound task execution");
 		std::this_thread::sleep_for(std::chrono::seconds(2));
 		require(!std::filesystem::exists(outputs / "descendant.txt"), "descendant survived timeout");
 		require(!std::filesystem::exists(outputs / "left.txt"), "background process outlived its task");
 
+		auto flooded = short_timeout.execute(definition, { "flood" }, inputs, outputs, 0, "task-id");
+		require(!flooded && flooded.error().find("timed out after 1 seconds") != std::string::npos && flooded.error().find("y\ny\n") != std::string::npos,
+				"continuous output blocked the timeout or was lost");
+
 		TaskExecutor capped({ definition }, directory.path().string(), 2);
-		auto large = capped.execute(definition, { "long" }, inputs, outputs, directory.path() / "stdout", 4294967297LL, "task-id");
+		auto large = capped.execute(definition, { "long" }, inputs, outputs, 4294967297LL, "task-id");
 		require(!large && large.error().find("timed out after 2 seconds") != std::string::npos, "timeout narrowed before applying the cap");
 	}
 }
