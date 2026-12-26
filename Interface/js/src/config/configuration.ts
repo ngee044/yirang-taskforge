@@ -22,7 +22,8 @@ export function loadConfiguration(): AppConfig {
     s3Bucket: process.env.S3_BUCKET ?? 'taskforge-jobs',
     s3PresignTtlSec: parseIntEnv('S3_PRESIGN_TTL_SEC', 600),
     sqsRequestQueueUrl: process.env.SQS_REQUEST_QUEUE_URL ?? '',
-    sqsMessageGroupId: process.env.SQS_MESSAGE_GROUP_ID ?? 'request',
+    // 빈 그룹 ID로는 기동해도 발행이 모두 실패하므로 기본값을 쓴다
+    sqsMessageGroupId: process.env.SQS_MESSAGE_GROUP_ID || 'request',
     redisHost: process.env.REDIS_HOST ?? '127.0.0.1',
     redisPort: parseIntEnv('REDIS_PORT', 6379),
     redisDb: parseIntEnv('REDIS_DB', 0),
@@ -40,6 +41,7 @@ export function validateRequired(config: AppConfig): void {
     throw new Error('S3_PRESIGN_TTL_SEC must be 1..604800');
   }
   if (config.redisTtlSec < 0) throw new Error('REDIS_TTL_SEC must be non-negative');
+  if (config.redisDb < 0) throw new Error('REDIS_DB must be non-negative');
   if (!config.s3Bucket) {
     throw new Error('S3_BUCKET is required');
   }

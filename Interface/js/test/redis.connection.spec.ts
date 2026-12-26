@@ -25,6 +25,15 @@ describe('Redis connection', () => {
 
   const reservations = (): string[] =>
     received.filter((command) => command.includes('\r\neval\r\n'));
+  const connect = (redisDb: number): RedisService =>
+    new RedisService(
+      new ConfigService<AppConfig, true>({
+        redisHost: '127.0.0.1',
+        redisPort: (server.address() as AddressInfo).port,
+        redisDb,
+        redisPassword: '',
+      }),
+    );
 
   const server = createServer((socket) => {
     sockets.push(socket);
@@ -40,14 +49,7 @@ describe('Redis connection', () => {
   beforeEach(() => {
     received.length = sockets.length = 0;
     reply = () => '+OK\r\n';
-    redis = new RedisService(
-      new ConfigService<AppConfig, true>({
-        redisHost: '127.0.0.1',
-        redisPort: (server.address() as AddressInfo).port,
-        redisDb: 0,
-        redisPassword: '',
-      }),
-    );
+    redis = connect(0);
   });
   // 단언이 실패해도 재연결을 멈춰 Jest가 끝나게 한다
   afterEach(async () => {
@@ -55,6 +57,23 @@ describe('Redis connection', () => {
     sockets.forEach((socket) => socket.destroy());
   });
   afterAll(() => server.close());
+
+  it.each([
+    'ERR DB index is out of range',
+    "NOPERM User default has no permissions to run the 'select' command",
+  ])(
+    'never uses database 0 when SELECT fails: %s',
+    async (failure) => {
+      redis = connect(99);
+      reply = (command) => (command.includes('\r\nselect\r\n') ? `-${failure}\r\n` : '+OK\r\n');
+      await expect(redis.get('job')).rejects.toThrow();
+      expect(received.filter((command) => command.includes('\r\nselect\r\n'))).not.toHaveLength(0);
+      expect(received.filter((command) => command.includes('\r\nget\r\n'))).toHaveLength(0);
+      reply = () => '+OK\r\n';
+      await expect(redis.get('job')).resolves.toBe('OK');
+    },
+    15000,
+  );
 
   it('replaces a silent connection and never replays the command it reported as failed', async () => {
     await expect(redis.get('before')).resolves.toBe('OK');
