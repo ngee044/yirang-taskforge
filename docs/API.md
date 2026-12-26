@@ -3,12 +3,12 @@
 | 항목 | 내용 |
 |---|---|
 | 문서 ID | YTF-API-001 |
-| 버전 | 3.2.0 |
+| 버전 | 3.3.0 |
 | 기준 표준 | ISO/IEC/IEEE 29148:2018 |
 | 작성일 | 2026-11-07 (현행화 판) |
-| 최종 수정일 | 2026-12-25 |
+| 최종 수정일 | 2026-12-26 |
 | 상태 | Active — 사용자 승인 여부를 뜻하지 않음 |
-| 대상 커밋 | `c6852ba` |
+| 대상 커밋 | `ebbd720` |
 
 이 문서는 REST(계약 A), SQS(계약 B), Redis(계약 C)의 기준입니다. Go 1.24+·Python 3.11+·TypeScript의 구현 편차와 결함은 계약과 구분해 기록합니다. 구조는 [SAD](SAD.md), 테스트는 [STP](STP.md)를 참조합니다.
 
@@ -77,11 +77,11 @@
 
 이전 버전과 동일한 202 → PUT → 조회 절차를 사용합니다. 이전 구현에서 허용되던 일부 긴 이름·과다한 배열·본문, 잘못된 타입과 경로는 거부되므로 업그레이드 전에 확인합니다. 신구 워커가 혼재하면 접수·복구 보장이 달라집니다. [SAD §4](SAD.md#4-배포운영)의 배포 순서를 따릅니다.
 
-검증은 `Interface/golang/internal/http/handlers/jobs.go:47`, `Interface/python/src/app/main.py:38`·`:51`·`Interface/python/src/app/schemas/jobs.py:23`, `Interface/js/src/main.ts:20`·`Interface/js/src/jobs/dto/create-job.dto.ts:35`·`Interface/js/src/jobs/jobs.controller.ts:27`에서 확인할 수 있습니다.
+검증은 `Interface/golang/internal/http/handlers/jobs.go:47`, `Interface/python/src/app/main.py:38`·`:51`·`Interface/python/src/app/schemas/jobs.py:23`, `Interface/js/src/main.ts:21`·`Interface/js/src/jobs/dto/create-job.dto.ts:35`·`Interface/js/src/jobs/jobs.controller.ts:27`에서 확인할 수 있습니다.
 
 ### A-2. `GET /api/v1/jobs/{job_id}`
 
-200의 `data`는 계약 C-1 문서입니다. 미존재는 404 `job_not_found`, 조회 실패는 500입니다(Go `get_failed`, Python/JS `internal_error`). 경로 ID는 UUID 형식으로 제한합니다. 형식 오류는 Go/JS 404, Python 422입니다. 직접 발행한 메시지의 ID가 UUID 형식이 아니면 작업은 실행되지만 이 API로 조회할 수 없습니다. `task_catalog` 등 임의 Redis 키를 상태 조회에 사용할 수 없습니다. `done` 또는 `failed`까지 클라이언트가 폴링합니다.
+200의 `data`는 계약 C-1 문서입니다. 미존재는 404 `job_not_found`, 조회 실패는 500입니다(Go `get_failed`, Python/JS `internal_error`). 경로 ID는 하이픈이 있는 36자 UUID로 제한하며 대소문자를 구별합니다. 형식 오류는 Go/JS 404, Python 422입니다. 직접 발행한 메시지의 ID가 이 형식이 아니면 작업은 실행되지만 이 API로 조회할 수 없습니다. `task_catalog` 등 임의 Redis 키를 상태 조회에 사용할 수 없습니다. `done` 또는 `failed`까지 클라이언트가 폴링합니다.
 
 ### A-3. `GET /api/v1/tasks`
 
@@ -92,6 +92,21 @@
 두 응답은 공통 `data` 형식으로 감싸지 않습니다. `/healthz`는 세 API 모두 `status=ok`, 가동 시간 `uptime_sec`(초 단위 숫자)와 현재 시각 `time`을 반환합니다. `/readyz`는 Redis/SQS/S3 전체 점검을 3초 이내에 끝내야 합니다(FR-OPS-01). 정상은 200 `status=ready`, 실패는 503 `status=not_ready`와 `checks`입니다. 내부 예외·엔드포인트·자격증명은 외부 응답에 포함하지 않아야 합니다(NFR-SEC-03).
 
 세 API 모두 점검 세 개를 동시에 시작하고 3초로 제한합니다. 한 저장소가 응답하지 않아도 정상인 저장소는 `ok`로 표시합니다. checks 값은 `ok` 또는 `unavailable`이며 내부 오류는 로그에만 남깁니다. Python 동기 SDK 호출은 응답 timeout 뒤 백그라운드에서 마무리될 수 있습니다. 검증 범위는 STP IT-12를 따릅니다.
+
+### A-5. 구현별 차이
+
+아래 요청은 계약에 포함되지 않으며 구현마다 결과가 다릅니다. 위에서 정한 경로·메서드·본문 형식을 따르는 클라이언트에는 영향이 없습니다.
+
+| 요청 | Go | Python | JS |
+|---|---|---|---|
+| 있는 경로에 지원하지 않는 메서드 | 404 `not_found` | 405 `http_error`와 `Allow` 헤더 | 404 `not_found` |
+| `GET` 경로에 `HEAD` | 404 | 405 | 같은 경로의 `GET`과 같은 상태 코드 |
+| 경로 끝에 `/`를 붙임 | `GET` 301, `POST` 307로 이동 | 307로 이동 | 이동하지 않고 처리 |
+| 잘못된 퍼센트 인코딩(`/api/v1/jobs/%zz`) | 400, 공통 오류 형식이 아닌 `text/plain` | 422 `invalid_request` | 400 `invalid_request` |
+| 미정의 필드의 값이 `NaN` | 400 | 접수 | 400 |
+| 미정의 필드의 값이 5,000자리 정수 | 접수 | 400 | 400 |
+| `input_files`가 두 번 나옴 | 뒤 배열에서 생략한 `filename`에 앞 배열의 값을 사용 | 마지막 배열만 사용 | 마지막 배열만 사용 |
+| gzip으로 압축한 본문 | 400 | 400 | 압축을 풀어 처리하고 푼 크기에 본문 한도를 적용 |
 
 ## 계약 B — SQS 요청 메시지 (`JobRequested@1.0`)
 
@@ -110,7 +125,7 @@
 
 | 필드 | 워커 검증 |
 |---|---|
-| `job_id` | 필수 `[A-Za-z0-9_-]{1,64}`. Redis 카탈로그 예약 키 `task_catalog` 제외. REST로 조회하려면 UUID 형식이어야 합니다. |
+| `job_id` | 필수 `[A-Za-z0-9_-]{1,64}`. Redis 카탈로그 예약 키 `task_catalog` 제외. REST로 조회하려면 하이픈이 있는 UUID여야 합니다. |
 | `mode` | 필수 `execute` |
 | `task.name` | 필수 비어 있지 않은 문자열, NUL 금지 |
 | `task.arguments` | 선택 문자열 배열, 최대 64개. 각 원소에 NUL 금지 |
@@ -132,11 +147,11 @@ AWS SDK는 요청 경로의 빈 구간, `.`, `..`을 정리하므로 이런 키�
   - API는 HTTP 4xx 중 SQS 서비스 오류 코드를 식별할 수 있고 일시적 오류가 아닌 경우에만 거절로 판정합니다. HTTP 408·429와 HTTP 400의 `RequestTimeout`·`RequestThrottled`·`KmsThrottled` 등은 복구 대상입니다.
   - HTTP 400 `{}`처럼 서비스 오류 코드가 없으면 발행 대기를 유지합니다. SDK가 빈 문자열, `Unknown`, `UnknownError` 또는 HTTP 상태 번호 자체를 오류 코드로 반환한 경우도 같습니다. `MessageId`가 없는 HTTP 200, 손상된 200·400 응답과 502도 결과 불명으로 처리합니다.
   - 오류 분류는 [SQS SendMessage](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/APIReference/API_SendMessage.html)와 [AWS 오류 분류](https://docs.aws.amazon.com/sdkref/latest/guide/feature-retry-behavior.html)를 참고합니다. 오류 코드 누락 시나리오는 `Tests/dispatch_probe.py:60`·`:312`에서 재현합니다.
-- 입력이 있으면 워커가 각 S3 객체의 `LastModified`를 업로드 기한과 초 단위로 비교합니다. 모두 기한 이내여야 합니다. 누락·지각은 기한까지 약 1초 간격으로 재확인하고 기한이 지나면 `upload expired`로 종결합니다. 일시적 조회 오류는 약 5초 후 다시 확인하며 기한을 120초 넘긴 뒤에도 확인할 수 없으면 `cannot verify S3 inputs before expiry`로 종결합니다. 두 경우 모두 해당 작업의 선언된 입력 키만 삭제하며, 삭제에 실패하면 정리 기록을 유지하고 5분 뒤 다시 시도합니다.
+- 입력이 있으면 워커가 각 S3 객체의 `LastModified`를 업로드 기한과 초 단위로 비교합니다. 모두 기한 이내여야 합니다. 누락·지각은 기한까지 약 1초 간격으로 재확인하고 기한이 지나면 `upload expired`로 종결합니다. 재확인은 지난번에 없던 파일부터 시작하며, 발행만 남은 작업이 있으면 그 작업을 먼저 처리합니다. 일시적 조회 오류는 약 5초 후 다시 확인하며 기한을 120초 넘긴 뒤에도 확인할 수 없으면 `cannot verify S3 inputs before expiry`로 종결합니다. 두 경우 모두 해당 작업의 선언된 입력 키만 삭제하며, 삭제에 실패하면 정리 기록을 유지하고 5분 뒤 다시 시도합니다.
 - 최초 발행 시한은 입력이 없으면 접수 시각, 있으면 준비 확인 시각부터 120초입니다. 워커는 본문·그룹·중복 제거 ID를 유지하고 송신 실패 시 기본 1·2·4·8초에 0–50% 지터를 더해 재시도합니다. 이후 기본 간격은 8초입니다. 시한이 지나도 여전히 발행 대기가 남아 있고 작업이 진행되지 않았으면 워커가 `queue delivery unconfirmed`로 실패를 기록합니다. 실제 판정은 워커와 저장소가 가용할 때 이루어집니다. 업로드·발행 대기는 실행 재시도 횟수에 포함하지 않습니다.
 - 버킷이나 입력 경로가 워커 설정과 다른 대기 기록은 발행하지 않습니다. 설정이 다른 워커가 처리할 수 있도록 기다린 뒤 `invalid dispatch …` 사유로 `failed`를 기록합니다. 업로드를 기다리는 작업이면 업로드 기한에서 120초가 지날 때까지, 그 밖에는 발행 시한까지 기다립니다. 손상되어 기한을 읽을 수 없는 기록은 확인하는 즉시 종결합니다. 선언된 입력을 신뢰할 수 없으므로 객체는 삭제하지 않습니다.
 
-송신 및 결과 판정은 Go `Interface/golang/internal/repository/sqsrepo/producer.go:34`·`:44`·`:55`, Python `Interface/python/src/app/repositories/sqs_repo.py:39`·`:47`·`:59`, JS `Interface/js/src/infra/sqs.service.ts:58`·`:69`·`:71`, 워커 `Main/JobDispatcher.cpp:80`·`:168`에서 확인할 수 있습니다.
+송신 및 결과 판정은 Go `Interface/golang/internal/repository/sqsrepo/producer.go:34`·`:44`·`:55`, Python `Interface/python/src/app/repositories/sqs_repo.py:39`·`:47`·`:59`, JS `Interface/js/src/infra/sqs.service.ts:58`·`:69`·`:71`, 워커 `Main/JobDispatcher.cpp:91`·`:224`에서 확인할 수 있습니다.
 
 ### 실패·재시도·ACK
 
@@ -152,9 +167,10 @@ AWS SDK는 요청 경로의 빈 구간, `.`, `..`을 정리하므로 이런 키�
 | 처리가 가시성 시간보다 오래 걸린 경우 | 결과나 재시도를 저장한 뒤 원본 ACK 보류. 재수신 시 종결된 작업은 실행 없이 ACK하고, 재시도가 예약된 작업은 다음 시도로 처리합니다. 이때도 상태의 `retry_count`를 이어서 세므로 전체 시도 횟수의 상한은 같습니다. |
 | 재수신 시 기존 종결 상태가 없고 일치하는 완료 기록을 읽은 경우 | 실행을 생략하고 결과 URL을 다시 서명한 뒤 `done` 저장 성공 시 ACK |
 | 완료 기록이 손상됐거나 다른 요청의 기록인 경우 | 실행하지 않고 `failed` 저장 후 ACK, 업무 재시도 없음 |
-| 입력 다운로드 중 종료 또는 종료 예산으로 출력 전송을 중단한 경우 | 추가 실행 재시도 횟수를 쓰지 않고 원본 ACK 보류 |
+| 입력 다운로드 중 종료 또는 종료 예산으로 출력 전송을 중단한 경우 | 추가 실행 재시도 횟수를 쓰지 않고 원본 ACK 보류. 다음 행에 따라 되돌림 |
+| 종료 신호 뒤에 받은 메시지를 포함해 워커가 종료할 때까지 ACK하지 않은 원본 | 가시성 시간을 0으로 바꿔 다른 워커나 재시작한 워커가 바로 받게 합니다. 이미 가시성 시간이 지났거나 변경에 실패하면 SQS가 가시성 시간에 따라 다시 전달합니다. |
 
-재시도 카운트는 `max(메시지 dlq_try_count, 로컬 try_count, 상태 retry_count)+1`입니다. 재발행 dedup ID는 `{job_id}-retry-{count}`입니다. 지연은 capped exponential 값에 0–50% jitter를 더하므로 설정 cap이 실제 대기 최대값은 아닙니다. 기본 3회 재시도의 재발행 대기 범위는 1–1.5초, 2–3초, 4–6초입니다(`Main/TaskForgeWorker.cpp:48`의 `backoff_with_jitter`, `:1101` 호출).
+재시도 카운트는 `max(메시지 dlq_try_count, 로컬 try_count, 상태 retry_count)+1`입니다. 재발행 dedup ID는 `{job_id}-retry-{count}`입니다. 지연은 capped exponential 값에 0–50% jitter를 더하므로 설정 cap이 실제 대기 최대값은 아닙니다. 기본 3회 재시도의 재발행 대기 범위는 1–1.5초, 2–3초, 4–6초입니다(`Main/TaskForgeWorker.cpp:48`의 `backoff_with_jitter`, `:1105` 호출).
 
 ### 실행 규약
 
@@ -162,7 +178,7 @@ AWS SDK는 요청 경로의 빈 구간, `.`, `..`을 정리하므로 이런 키�
 
 워커는 실행 시도마다 새 임시 디렉터리를 사용합니다. 같은 로컬 경로가 이미 존재하거나 입력 파일을 끝까지 쓰지 못하면 태스크를 실행하지 않습니다. 빈 객체도 유효합니다. 저장 결과는 같은 S3 `GetObject` 응답의 바이트 수와 대조합니다. `wordcount`와 `checksum`은 숨김 파일과 끝 개행을 포함한 입력 이름을 보존해 각각 `.wordcount.txt`와 `.sha256.txt`를 붙입니다.
 
-실행파일은 whitelist에서 선택하며 입력·출력 디렉터리를 첫 두 인자로 전달합니다. REST의 생략/null은 계약 B에서 timeout 필드를 생략하므로 워커 기본값을 사용합니다. 직접 SQS는 필드 부재 또는 정수 0/음수에 기본값을 적용하며, 명시 null은 스키마 위반으로 거부합니다. 양수 요청값은 워커 기본값으로 상한을 제한합니다. REST는 명시 0/음수를 거부합니다. 실행 전 POSIX 프로세스 그룹을 만들고 timeout 시 그룹 전체를 SIGKILL합니다. 태스크가 끝난 뒤에도 같은 그룹에 남은 자손은 SIGKILL로 정리합니다. 자식에는 워커의 SIGINT/SIGTERM 차단 마스크를 물려주지 않습니다. 신호로 끝난 태스크의 `exit_code`는 128 + 신호 번호입니다. `stdout_tail`은 stdout·stderr의 마지막 2048바이트이며, 절단 경계에서 잘린 문자를 제거하고 UTF-8이 아닌 바이트는 U+FFFD로 바꿔 저장합니다. 시간 초과로 끝나면 그때까지의 출력을 `failure_reason`에 담습니다.
+실행파일은 whitelist에서 선택하며 입력·출력 디렉터리를 첫 두 인자로 전달합니다. REST의 생략/null은 계약 B에서 timeout 필드를 생략하므로 워커 기본값을 사용합니다. 직접 SQS는 필드 부재 또는 정수 0/음수에 기본값을 적용하며, 명시 null은 스키마 위반으로 거부합니다. 양수 요청값은 워커 기본값으로 상한을 제한합니다. REST는 명시 0/음수를 거부합니다. 실행 전 POSIX 프로세스 그룹을 만들고 timeout 시 그룹 전체를 SIGKILL합니다. 태스크가 끝난 뒤에도 같은 그룹에 남은 자손은 SIGKILL로 정리합니다. 자식에는 워커의 SIGINT/SIGTERM 차단 마스크를 물려주지 않습니다. 신호로 끝난 태스크의 `exit_code`는 128 + 신호 번호입니다. `stdout_tail`은 stdout·stderr를 출력한 순서대로 합친 마지막 2048바이트이며, 절단 경계에서 잘린 문자를 제거하고 UTF-8이 아닌 바이트는 U+FFFD로 바꿔 저장합니다. 태스크가 `/dev/stdout`이나 `/dev/stderr`를 경로로 열어 쓴 내용도 포함합니다. 시간 초과로 끝나면 그때까지의 출력을 `failure_reason`에 담습니다.
 
 #### 결과 파일
 
@@ -183,7 +199,7 @@ AWS SDK는 요청 경로의 빈 구간, `.`, `..`을 정리하므로 이런 키�
 
 재수신 시 일치하는 완료 기록이 있으면 정상 메시지의 결과 URL을 재생성해 상태를 복구합니다. `running`이 남아 있으면 임대 선점 전에 확인합니다. 상태가 만료된 경우에는 화이트리스트 확인과 임대 선점 후 복구하므로 재수신 가능 기간 동안 해당 태스크의 등록을 유지합니다. 기존 `done`이 있으면 그 문서와 URL을 유지합니다. 이 복구는 메시지 재수신이 필요하며 조회만으로 URL을 갱신하지 않습니다. 완료 기록을 쓰기 전의 장애, 기록 삭제·만료 후 상태도 없는 경우에는 재실행이 가능합니다. LocalStack 초기화 시 새 버킷에 적용하는 기록 만료 정책은 14일입니다. 운영 버킷의 권한과 보관 정책은 [SAD §4](SAD.md#4-배포운영)를 따릅니다.
 
-근거는 `Main/TaskExecutor.cpp:120`, `Main/TaskForgeWorker.cpp:731`·`:849`, `Main/CompletionStore.cpp:19`·`:83` 및 `docker/localstack-init/10-init.sh:5`입니다.
+근거는 `Main/TaskExecutor.cpp:146`, `Main/TaskForgeWorker.cpp:734`·`:852`, `Main/CompletionStore.cpp:19`·`:83` 및 `docker/localstack-init/10-init.sh:5`입니다.
 
 ## 계약 C — Redis 문서
 
@@ -207,7 +223,7 @@ AWS SDK는 요청 경로의 빈 구간, `.`, `..`을 정리하므로 이런 키�
 
 ### C-2. 카탈로그: `task_catalog`
 
-워커 기동 시 `{tasks:[{name,description}],updated_at}`를 게시합니다. TTL을 지정하지 않아 자동 만료되지 않습니다. 실행 경로·default_timeout은 공개하지 않습니다(`Main/TaskForgeWorker.cpp:418` `upload_task_catalog`).
+워커 기동 시 `{tasks:[{name,description}],updated_at}`를 게시합니다. TTL을 지정하지 않아 자동 만료되지 않습니다. 실행 경로·default_timeout은 공개하지 않습니다(`Main/TaskForgeWorker.cpp:421` `upload_task_catalog`).
 
 ### C-3. 접수와 발행을 위한 내부 키
 
@@ -217,7 +233,7 @@ AWS SDK는 요청 경로의 빈 구간, `.`, `..`을 정리하므로 이런 키�
 |---|---|
 | `taskforge:request:{key}` | 정규화한 UUID v4 키로 조회합니다. `task_name`, `arguments`, `filenames`, `timeout_sec`(미지정 0)과 최초 202의 `data`인 `result`를 보관합니다. 최초 거절을 확정한 경우에만 동일한 값을 확인하고 삭제합니다. |
 | `taskforge:pending:{job_id}` | 계약 B의 JSON 문자열 `body`, `group_id`, 초 단위 Unix 시각 `upload_until`·`publish_until`을 기록합니다. 비활성 기한은 0입니다. 워커가 송신 시도 횟수 `attempts` 또는 정리 표시 `cleanup`을 추가합니다. API가 보낸 접수의 내용이 이 값과 같으면 이미 저장한 자신의 접수로 보고 성공으로 처리합니다. |
-| `taskforge:dispatch` | 정렬 집합의 멤버는 작업 ID, 점수는 다음 확인 또는 선점 만료 시각(Unix 밀리초)입니다. 워커는 30초간 선점하고 입력 조회 도중 남은 시간이 15초 이하면 연장합니다. 점수·대기 원문을 비교하여 갱신합니다. |
+| `taskforge:dispatch` | 정렬 집합의 멤버는 작업 ID, 점수는 다음 확인 또는 선점 만료 시각(Unix 밀리초)입니다. 워커는 30초간 선점하고 입력 조회 도중 남은 시간이 15초 이하면 연장합니다. 확인하던 중에 종료하면 점수를 현재 시각으로 바꿔 선점을 풉니다. 점수·대기 원문을 비교하여 갱신합니다. |
 | `taskforge:lease:{job_id}` | 워커가 `running` 전이와 함께 발급하는 실행 소유 토큰입니다. TTL은 `default_timeout_sec + 60`초(기본 90초)입니다. 파일 처리 중 주기적으로, 실행 직전에 강제로 소유권을 확인·갱신합니다. |
 | `taskforge:healthcheck` | 워커 기동 시 쓰기 점검용 `ok`, TTL 5초입니다. |
 
@@ -225,7 +241,7 @@ AWS SDK는 요청 경로의 빈 구간, `.`, `..`을 정리하므로 이런 키�
 
 발행 대기와 정렬 집합 항목은 별도 TTL을 두지 않습니다. 발행 확인, 실행 선점, 실패 종결 또는 만료 입력 정리 후 제거합니다. 워커가 장기 중단되면 재가동 전에 대기 건수와 데이터 보존 상태를 확인합니다.
 
-근거는 `Interface/golang/internal/repository/redisrepo/redisrepo.go:90`, `Interface/python/src/app/repositories/redis_repo.py:76`, `Interface/js/src/infra/redis.service.ts:99`, `Main/JobDispatcher.cpp:168`, `Main/JobState.cpp:14`·`:166`입니다.
+근거는 `Interface/golang/internal/repository/redisrepo/redisrepo.go:95`, `Interface/python/src/app/repositories/redis_repo.py:79`, `Interface/js/src/infra/redis.service.ts:102`, `Main/JobDispatcher.cpp:224`, `Main/JobState.cpp:14`·`:166`입니다.
 
 ## 변경 이력
 
@@ -238,3 +254,4 @@ AWS SDK는 요청 경로의 빈 구간, `.`, `..`을 정리하므로 이런 키�
 | 3.0.0 | 2026-12-23 | 입력 상한과 UTF-8 검증, 선택적 재요청 키, 업로드 확인·발행 판정과 복구, 실행 임대·완료 기록과 비공개 Redis 키 계약 추가 |
 | 3.1.0 | 2026-12-25 | 결과 파일 조건, S3 키의 경로 구간, SQS가 거절하는 문자의 변환, 처리할 수 없는 발행 기록의 종결, `/healthz` 필드와 구현별 오류 응답 차이 명시 |
 | 3.2.0 | 2026-12-25 | 연결이 끊겨 다시 보낸 접수에 세 API가 같은 응답을 하도록 맞춘 내용 반영 |
+| 3.3.0 | 2026-12-26 | 종료할 때 ACK하지 않은 원본과 발행 선점의 반환, 발행 대기의 처리 순서, `stdout_tail`의 범위, 상태 조회 ID의 형식과 계약 밖 요청의 구현별 차이(A-5) 명시 |

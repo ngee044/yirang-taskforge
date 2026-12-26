@@ -29,6 +29,11 @@ func New(addr string, db int, password string) *Repository {
 			// Without this, go-redis ignores ctx deadlines for socket I/O and falls back to the
 			// 3s default ReadTimeout, so operationTimeout would never take effect.
 			ContextTimeoutEnabled: true,
+			// A connection that died without FIN/RST still looks healthy and costs one request its
+			// whole timeout, so drop idle connections before many requests can meet one.
+			ConnMaxIdleTime: 5 * time.Second,
+			// CLIENT SETINFO spends a round trip of the first request's operationTimeout.
+			DisableIdentity: true,
 		}),
 	}
 }

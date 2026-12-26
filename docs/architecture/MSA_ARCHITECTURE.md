@@ -3,12 +3,12 @@
 | 항목 | 내용 |
 |---|---|
 | 문서 ID | YTF-ARCH-001 |
-| 버전 | 2.0.1 |
+| 버전 | 2.0.2 |
 | 기준 표준 | ISO/IEC/IEEE 42010:2022 |
 | 작성일 | 2026-11-07 (현행화 판) |
-| 최종 수정일 | 2026-12-25 |
+| 최종 수정일 | 2026-12-26 |
 | 상태 | Active — 사용자 승인 여부를 뜻하지 않음 |
-| 대상 커밋 | `0847c9d` |
+| 대상 커밋 | `ebbd720` |
 
 ## 1. 현재 적용 프로파일
 
@@ -38,7 +38,7 @@
 | 실행 임대·카탈로그 | 워커가 관리합니다. | 실행은 작업 ID와 토큰으로 조정하며 API에는 카탈로그만 공개합니다. |
 | S3 객체 | 클라이언트가 발급된 URL로 업로드하고 워커가 만료 입력을 정리하며 결과와 완료 기록을 저장합니다. | 완료 기록 경로는 예약합니다. API의 상태 조회는 Redis만 읽습니다. |
 
-근거는 `Interface/golang/internal/service/job.go:131`, `Interface/python/src/app/services/job_service.py:62`, `Interface/js/src/jobs/jobs.service.ts:62`, `Main/JobDispatcher.cpp:168`, `Main/JobState.cpp:14`, `Main/CompletionStore.cpp:83`입니다.
+근거는 `Interface/golang/internal/service/job.go:131`, `Interface/python/src/app/services/job_service.py:62`, `Interface/js/src/jobs/jobs.service.ts:62`, `Main/JobDispatcher.cpp:224`, `Main/JobState.cpp:14`, `Main/CompletionStore.cpp:83`입니다.
 
 ## 3. 계약과 신뢰성
 
@@ -50,7 +50,7 @@ at-least-once 소비에서 상태·임대·완료 기록 처리 오류는 원본
 
 ## 4. 수명주기·운영
 
-기동은 필수 설정 검증 → 의존성 연결 → 소비/서빙 순서입니다. 종료는 신규 요청·소비 중단 → 진행 중 처리 drain → 연결·스레드 정리 순서입니다. 시그널 핸들러에서 Logger, mutex, 객체 해제를 직접 수행하지 않습니다. CppToolkit 종료 시그니처는 [모듈 가이드](../module_usage_guide.md)를 확인합니다.
+기동은 필수 설정 검증 → 의존성 연결 → 소비/서빙 순서입니다. 종료는 신규 요청·소비 중단 → 진행 중 처리 drain → 연결·스레드 정리 순서입니다. 처리하지 못한 메시지와 발행 선점은 종료하기 전에 되돌려 다른 인스턴스가 바로 이어받게 합니다. 시그널 핸들러에서 Logger, mutex, 객체 해제를 직접 수행하지 않습니다. CppToolkit 종료 시그니처는 [모듈 가이드](../module_usage_guide.md)를 확인합니다.
 
 API `/healthz`와 `/readyz`는 생존과 의존성 준비를 구분합니다. 준비 점검은 전체 3초 예산을 적용하고 내부 예외를 노출하지 않습니다. 워커는 Redis 연결·소켓 대기와 기동 재시도에 각각 시간 예산을 적용합니다. AWS 호출은 SDK 중첩 재시도를 끄고 수신·입력 다운로드·발행 경로별로 재시도합니다. 출력 전송은 종료 요청 후 35초까지만 계속하며 워커의 Compose 종료 유예는 90초입니다. 진행 중인 작업과 네트워크 I/O까지 포함한 절대 상한은 별도 검증이 필요합니다.
 
@@ -77,3 +77,4 @@ API `/healthz`와 `/readyz`는 생존과 의존성 준비를 구분합니다. �
 | 1.1.0 | 2026-11-07 | 상태 오류 ACK 보류 시정과 재실행 한계 반영 |
 | 2.0.0 | 2026-12-23 | 접수·발행 확인과 대기, 실행 임대·결과 복구의 소유권과 배포 순서, Redis·AWS 시간 제한 반영 |
 | 2.0.1 | 2026-12-25 | 종료 요청 후 출력 전송 중단 시점과 근거 행 번호 갱신 |
+| 2.0.2 | 2026-12-26 | 종료할 때 메시지와 발행 선점을 되돌리는 원칙과 근거 행 번호 갱신 |

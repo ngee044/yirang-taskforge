@@ -1,4 +1,4 @@
-"""프록시로 S3 전송을 늦추거나 멈추고 Redis 연결을 끊어 긴 전송, 정체, 종료와 재수신을 확인합니다."""
+"""프록시로 S3를 늦추거나 멈추고 Redis 연결을 끊어 긴 전송, 정체, 발행 순서, 종료와 재수신을 확인합니다."""
 
 from __future__ import annotations
 
@@ -59,6 +59,7 @@ def main() -> None:
     slow = f"{prefix}-slow"
     stalled = f"{prefix}-stalled"
     disconnected = f"{prefix}-disconnected"
+    waiting = f"{prefix}-waiting"
 
     def aws(*args: str) -> str:
         return docker("exec", LOCALSTACK, "awslocal", *args)
@@ -89,6 +90,37 @@ def main() -> None:
     def finished(job: str) -> bool:
         return document(job).get("status") in ("done", "failed")
 
+    def admit(job: str, files: int) -> None:
+        """API가 접수할 때처럼 waiting 워커가 보는 DB에 상태와 발행 대기를 저장합니다."""
+        keys = [f"jobs/{job}/inputs/{index:02}" for index in range(files)]
+        body = {
+            "job_id": job,
+            "mode": "execute",
+            "task": {"name": "success", "arguments": []},
+            "download_s3": [{"bucket": prefix, "key": key, "method": "GET"} for key in keys],
+            "output_prefix": f"jobs/{job}/outputs/",
+            "enqueued_at": "2026-12-24T00:00:00Z",
+        }
+        now = time.time()
+        pending = {
+            "body": json.dumps(body),
+            "group_id": "request",
+            "upload_until": int(now) + 600 if files else 0,
+            "publish_until": int(now) + (720 if files else 120),
+        }
+        state = json.dumps({"job_id": job, "status": "queued"})
+        redis("-n", "1", "MSET", job, state, f"taskforge:pending:{job}", json.dumps(pending))
+        redis("-n", "1", "ZADD", "taskforge:dispatch", str(int(now * 1000)), job)
+
+    def due_in(job: str) -> float:
+        """다음 확인까지 남은 시간(초)입니다. 워커가 확인하는 동안에는 선점 기간(30초)만큼 뒤입니다."""
+        return int(redis("-n", "1", "ZSCORE", "taskforge:dispatch", job)) / 1000 - time.time()
+
+    def published(job: str) -> float:
+        started = time.monotonic()
+        wait_for(lambda: redis("-n", "1", "EXISTS", f"taskforge:pending:{job}") == "0", f"publish {job}")
+        return time.monotonic() - started
+
     with tempfile.TemporaryDirectory(prefix="transfer-") as directory, ExitStack() as resources:
 
         def run(name: str, image: str, *options: str, command: tuple[str, ...] = ()) -> None:
@@ -111,6 +143,8 @@ def main() -> None:
             slow: (LOCALSTACK, 4566, RATE, 0, ""),
             stalled: (LOCALSTACK, 4566, RATE, 1024 * 1024, ""),
             disconnected: (redis_name, 6379, 10**9, 0, RENEW),
+            # 조회 요청이 약 0.8KB이므로 S3 HEAD 한 번에 약 0.15초가 걸립니다.
+            waiting: (LOCALSTACK, 4566, 5000, 0, ""),
         }
         for worker, proxy in proxies.items():
             attributes = '{"FifoQueue":"true","ContentBasedDeduplication":"true"}'
@@ -143,6 +177,8 @@ def main() -> None:
                     "dlq_path": "/app/dlq",
                     "dlq_max_retry_count": 1,
                 }
+            if worker == waiting:
+                config["redis_db_index"] = 1
             settings = path / worker
             settings.mkdir()
             settings.chmod(0o755)
@@ -165,6 +201,28 @@ def main() -> None:
             copied = send(slow, "copy", key)
             blocked = send(stalled, "big")
             following = send(stalled, "success")
+
+            # 파일 32개 중 하나를 올리지 않은 작업들입니다. 워커는 마지막 파일부터 확인하므로, 첫 파일이 없으면
+            # 처음 확인할 때 모든 파일을 조회해 약 5초가 걸립니다. 네 작업을 이렇게 모두 확인하면 약 20초이므로,
+            # 아래 두 검사는 그보다 짧은 시간을 기준으로 삼습니다.
+            uploading = [str(uuid.uuid4()) for _ in range(5)]
+            in_order = [str(uuid.uuid4()) for _ in range(4)]
+            script = "".join(
+                f"mkdir -p /tmp/{prefix}/{job}/inputs && cd /tmp/{prefix}/{job}/inputs && touch $(seq -w {files}) && "
+                for jobs, files in ((uploading, "1 31"), (in_order, "0 30"))
+                for job in jobs
+            )
+            docker("exec", LOCALSTACK, "sh", "-c", script + "true")
+            resources.callback(docker, "exec", LOCALSTACK, "rm", "-r", f"/tmp/{prefix}")
+            aws("s3", "cp", "--recursive", "--quiet", f"/tmp/{prefix}", f"s3://{prefix}/jobs")
+            for job in uploading[:4]:
+                admit(job, 32)
+            wait_for(lambda: due_in(uploading[0]) > 10, "first upload check")
+            urgent = str(uuid.uuid4())
+            admit(urgent, 0)
+            elapsed = published(urgent)
+            assert elapsed < 15, elapsed
+            print(f"PASS: a job without inputs was published in {elapsed:.1f}s, before 4 jobs that await uploads")
 
             retried = send(disconnected, "success")
             wait_for(lambda: finished(retried), "delivery after a broken lease renewal")
@@ -192,6 +250,22 @@ def main() -> None:
             wait_for(lambda: finished(image), "job that changes or links a file of the image")
             assert document(image)["status"] == "failed", document(image)
             print("PASS: a task cannot replace a file of the worker image or publish it through a hard link")
+
+            wait_for(lambda: all(due_in(job) < 5 for job in uploading[:4]), "first check of every upload")
+            ready = str(uuid.uuid4())
+            aws("s3api", "put-object", "--bucket", prefix, "--key", f"jobs/{ready}/inputs/00")
+            for job in in_order:
+                admit(job, 32)
+            admit(ready, 1)
+            elapsed = published(ready)
+            assert elapsed < 8, elapsed
+            admit(uploading[4], 32)
+            wait_for(lambda: due_in(uploading[4]) > 10, "upload check in progress")
+            docker("stop", "-t", "30", waiting)
+            assert due_in(uploading[4]) <= 0, due_in(uploading[4])
+            print(
+                f"PASS: only missing files are checked again ({elapsed:.1f}s); SIGTERM released the job being checked"
+            )
 
             wait_for(lambda: finished(following), "job after a stalled upload")
             assert document(blocked)["status"] == "failed" and document(following)["status"] == "done"

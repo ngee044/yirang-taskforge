@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <chrono>
 #include <format>
+#include <iterator>
 #include <random>
 #include <utility>
 
@@ -23,14 +24,16 @@ namespace
 {
 	constexpr int64_t dispatch_lease_ms = 30000;
 	constexpr int64_t cleanup_retry_ms = 300000;
+	constexpr int64_t upload_memory_ms = 600000;
+	constexpr int64_t due_refresh_ms = 250;
 	constexpr int publication_window_sec = 120;
 
 	// ZSET 점수를 다음 시도 시각으로 사용합니다. 도중에 워커가 종료돼도 항목이 남습니다.
 	constexpr char claim[] = R"(
-local ids = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', ARGV[1], 'LIMIT', 0, 1)
-if #ids == 0 then return nil end
-redis.call('ZADD', KEYS[1], ARGV[2], ids[1])
-return ids[1]
+local due = redis.call('ZSCORE', KEYS[1], KEYS[2])
+if not due or tonumber(due) > tonumber(ARGV[1]) then return 0 end
+redis.call('ZADD', KEYS[1], ARGV[2], KEYS[2])
+return 1
 )";
 
 	constexpr char advance[] = R"(
@@ -40,11 +43,19 @@ if ARGV[3] == '' then
     redis.call('DEL', KEYS[3])
     redis.call('ZREM', KEYS[1], KEYS[2])
 else
-    redis.call('SET', KEYS[3], ARGV[3])
+    if ARGV[3] ~= ARGV[2] then redis.call('SET', KEYS[3], ARGV[3]) end
     redis.call('ZADD', KEYS[1], ARGV[4], KEYS[2])
 end
 return 1
 )";
+
+	auto awaits_upload(const std::string& raw) -> bool
+	{
+		boost::system::error_code error;
+		const auto pending = boost::json::parse(raw, error);
+		const auto* until = !error && pending.is_object() ? pending.as_object().if_contains("upload_until") : nullptr;
+		return until != nullptr && until->is_int64() && until->as_int64() > 0;
+	}
 
 	auto now_ms(void) -> int64_t { return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count(); }
 
@@ -114,10 +125,55 @@ auto JobDispatcher::check_queue(void) const -> std::expected<void, std::string>
 	return {};
 }
 
-auto JobDispatcher::inputs_ready(const std::vector<std::string>& keys, int64_t until, const std::function<bool()>& renew) const -> std::expected<bool, std::string>
+auto JobDispatcher::next_due(void) -> std::optional<std::string>
 {
-	for (const auto& key : keys)
+	const auto now = now_ms();
+	if (due_.empty() || now >= refresh_at_)
 	{
+		// 다른 워커가 끝낸 작업은 목록에 다시 나타나지 않습니다.
+		std::erase_if(uploads_, [now](const auto& upload) { return now - upload.second.seen_at > upload_memory_ms; });
+
+		due_.clear();
+		std::vector<std::string> ids;
+		const sw::redis::RightBoundedInterval<double> until_now(static_cast<double>(now), sw::redis::BoundType::LEFT_OPEN);
+		redis_.zrangebyscore(StorageKeys::dispatch, until_now, std::back_inserter(ids));
+		for (const auto& id : ids)
+		{
+			if (!uploads_.contains(id))
+			{
+				// GET과 달리 문자열이 아닌 값에도 예외를 던지지 않으므로, 잘못된 항목 하나가 다른 항목의 발행을 막지 않습니다.
+				std::vector<sw::redis::OptionalString> pending;
+				redis_.mget({ std::format("{}{}", StorageKeys::pending, id) }, std::back_inserter(pending));
+				// 발행만 남은 작업은 시한이 짧으므로, S3 조회가 느릴 때도 업로드를 기다리는 작업보다 먼저 처리합니다.
+				if (!awaits_upload(pending.front().value_or("")))
+				{
+					return id;
+				}
+			}
+			uploads_[id].seen_at = now;
+		}
+		// 대기 작업이 많을 때 항목마다 목록 전체를 다시 읽지 않게 합니다. 그 사이 바뀐 항목은 claim이 걸러냅니다.
+		due_.assign(std::make_move_iterator(ids.begin()), std::make_move_iterator(ids.end()));
+		refresh_at_ = now_ms() + due_refresh_ms;
+	}
+	if (due_.empty())
+	{
+		return std::nullopt;
+	}
+	auto id = std::move(due_.front());
+	due_.pop_front();
+	return id;
+}
+
+auto JobDispatcher::inputs_ready(const std::vector<std::string>& keys, size_t& missing, int64_t until, const std::function<bool()>& renew) const
+	-> std::expected<bool, std::string>
+{
+	// 이미 올라온 파일을 매번 다시 조회하지 않도록 지난번에 없던 파일부터 확인합니다. 발행하려면 모든 파일이 있어야 합니다.
+	const auto first = missing;
+	for (size_t checked = 0; checked < keys.size(); ++checked)
+	{
+		missing = (first + checked) % keys.size();
+		const auto& key = keys[keys.size() - 1 - missing];
 		if (!running_.load())
 		{
 			return std::unexpected("worker stopping");
@@ -175,14 +231,18 @@ auto JobDispatcher::process_one(void) -> std::expected<bool, std::string>
 	};
 	try
 	{
-		const auto now = now_ms();
-		auto lease_until = now + dispatch_lease_ms;
-		const auto claimed = redis_.eval<sw::redis::OptionalString>(claim, { StorageKeys::dispatch }, { std::to_string(now), std::to_string(lease_until) });
-		if (!claimed)
+		const auto next_id = next_due();
+		if (!next_id)
 		{
 			return false;
 		}
-		const auto& id = *claimed;
+		const auto& id = *next_id;
+		const auto now = now_ms();
+		auto lease_until = now + dispatch_lease_ms;
+		if (redis_.eval<long long>(claim, { StorageKeys::dispatch, id }, { std::to_string(now), std::to_string(lease_until) }) == 0)
+		{
+			return true;
+		}
 		if (!MessageValidation::is_valid_job_id(id))
 		{
 			return skip("invalid dispatch ID");
@@ -264,7 +324,7 @@ auto JobDispatcher::process_one(void) -> std::expected<bool, std::string>
 		}
 		if (!cleanup && upload_until > 0)
 		{
-			const auto ready = inputs_ready(*keys, upload_until,
+			const auto ready = inputs_ready(*keys, uploads_[id].missing, upload_until,
 											[&]()
 											{
 												const auto current = now_ms();
@@ -283,10 +343,8 @@ auto JobDispatcher::process_one(void) -> std::expected<bool, std::string>
 			if (!ready && (!running_.load() || now_ms() / 1000 <= upload_until + publication_window_sec))
 			{
 				// 일시적인 조회 오류를 입력 누락으로 오인하지 않고 기한 내 도착 여부를 다시 확인합니다.
-				if (running_.load())
-				{
-					update(raw, now_ms() + 5000);
-				}
+				// 종료 중이면 다른 워커가 선점 만료를 기다리지 않고 바로 이어받게 합니다.
+				update(raw, now_ms() + (running_.load() ? 5000 : 0));
 				return skip(std::format("dispatch [{}]: {}", id, ready.error()));
 			}
 			if (ready && !*ready && now / 1000 <= upload_until)
@@ -319,15 +377,14 @@ auto JobDispatcher::process_one(void) -> std::expected<bool, std::string>
 			auto removed = delete_inputs(*keys);
 			if (!removed)
 			{
-				if (running_.load())
-				{
-					update(raw, now_ms() + cleanup_retry_ms);
-				}
+				update(raw, now_ms() + (running_.load() ? cleanup_retry_ms : 0));
 				return skip(std::format("cleanup [{}]: {}", id, removed.error()));
 			}
 			update("");
 			return true;
 		}
+		// 다른 워커가 입력 확인을 끝낸 작업도 지워야 다시 발행할 때 next_due가 먼저 고릅니다.
+		uploads_.erase(id);
 		if (now_ms() / 1000 >= publish_until)
 		{
 			auto saved = expire("queue delivery unconfirmed", "");
@@ -341,7 +398,12 @@ auto JobDispatcher::process_one(void) -> std::expected<bool, std::string>
 		auto attempts = pending.contains("attempts") ? pending.at("attempts").as_int64() : 0;
 		pending["attempts"] = ++attempts;
 		auto sending = boost::json::serialize(pending);
-		if (!running_.load() || !update(sending, lease_until))
+		if (!running_.load())
+		{
+			update(raw, now_ms());
+			return true;
+		}
+		if (!update(sending, lease_until))
 		{
 			return true;
 		}

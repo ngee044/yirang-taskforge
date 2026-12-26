@@ -2,21 +2,26 @@
 
 #include "Logger.h"
 
+#include <boost/asio/buffer.hpp>
+#include <boost/asio/connect_pipe.hpp>
 #include <boost/asio/io_context.hpp>
+#include <boost/asio/readable_pipe.hpp>
 #include <boost/asio/steady_timer.hpp>
+#include <boost/asio/writable_pipe.hpp>
 #include <boost/process/v2/environment.hpp>
 #include <boost/process/v2/process.hpp>
 #include <boost/process/v2/stdio.hpp>
 #include <boost/system/system_error.hpp>
 
-#include <algorithm>
 #include <chrono>
 #include <cerrno>
 #include <csignal>
-#include <cstdio>
 #include <format>
+#include <functional>
+#include <set>
 #include <system_error>
 
+#include <fcntl.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -24,7 +29,10 @@ using namespace Utilities;
 
 namespace
 {
-	constexpr long stdout_tail_bytes = 2048;
+	constexpr size_t stdout_tail_bytes = 2048;
+	constexpr size_t output_buffer_bytes = 65536;
+	constexpr size_t max_pipe_bytes = 1048576;
+	constexpr auto executable_bits = std::filesystem::perms::owner_exec | std::filesystem::perms::group_exec | std::filesystem::perms::others_exec;
 
 	struct TaskProcessGroup
 	{
@@ -69,11 +77,35 @@ auto TaskExecutor::find_task(const std::string& name) const -> std::optional<Tas
 	return std::nullopt;
 }
 
+auto TaskExecutor::whitelist_warnings(void) const -> std::vector<std::string>
+{
+	std::vector<std::string> warnings;
+	std::set<std::string> names;
+	for (const auto& definition : whitelist_)
+	{
+		if (!names.insert(definition.name).second)
+		{
+			warnings.push_back(std::format("task [{}] is registered more than once: only the first entry is used", definition.name));
+		}
+
+		const auto executable_path = resolve_executable(definition.executable);
+		std::error_code error_code;
+		const auto status = std::filesystem::status(executable_path, error_code);
+		// Docker Desktop의 바인드 마운트에서는 실행 권한이 없는 파일에도 access()가 성공하므로 권한 비트도 확인합니다.
+		if (!std::filesystem::is_regular_file(status) || (status.permissions() & executable_bits) == std::filesystem::perms::none
+			|| ::access(executable_path.c_str(), X_OK) != 0)
+		{
+			warnings.push_back(std::format("task [{}] cannot be executed: {}", definition.name, executable_path.string()));
+		}
+	}
+
+	return warnings;
+}
+
 auto TaskExecutor::execute(const TaskDefinition& task,
 						   const std::vector<std::string>& arguments,
 						   const std::filesystem::path& inputs_dir,
 						   const std::filesystem::path& outputs_dir,
-						   const std::filesystem::path& stdout_path,
 						   int64_t timeout_sec,
 						   const std::string& job_id) -> std::expected<TaskExecutionResult, std::string>
 {
@@ -88,12 +120,6 @@ auto TaskExecutor::execute(const TaskDefinition& task,
 	}
 
 	auto effective_timeout = timeout_sec > 0 && timeout_sec < default_timeout_sec_ ? timeout_sec : default_timeout_sec_;
-
-	std::FILE* stdout_file = std::fopen(stdout_path.string().c_str(), "w+");
-	if (stdout_file == nullptr)
-	{
-		return std::unexpected("cannot open stdout capture file");
-	}
 
 	std::vector<std::string> process_arguments;
 	process_arguments.push_back(inputs_dir.string());
@@ -119,9 +145,37 @@ auto TaskExecutor::execute(const TaskDefinition& task,
 		}
 		environment.emplace_back(std::format("TASKFORGE_JOB_ID={}", job_id));
 		boost::asio::io_context io_context;
+		// 파일로 받으면 태스크가 /dev/stderr를 다시 열 때 앞선 출력을 덮어쓰고, 디스크가 가득 차면 실패 원인도 남지 않습니다.
+		boost::asio::readable_pipe output(io_context);
+		boost::asio::writable_pipe task_output(io_context);
+		boost::asio::connect_pipe(output, task_output);
 		boost::process::v2::process process(io_context, executable_path.string(), process_arguments,
-											boost::process::v2::process_stdio{ nullptr, stdout_file, stdout_file }, bp::process_environment(environment),
+											boost::process::v2::process_stdio{ nullptr, task_output, task_output }, bp::process_environment(environment),
 											TaskProcessGroup{});
+		task_output.close();
+
+		std::vector<char> buffer(output_buffer_bytes);
+		auto& tail = result.stdout_tail;
+		bool truncated = false;
+		auto append = [&](size_t size) -> void
+		{
+			tail.append(buffer.data(), size);
+			if (tail.size() > stdout_tail_bytes)
+			{
+				tail.erase(0, tail.size() - stdout_tail_bytes);
+				truncated = true;
+			}
+		};
+		bool exited = false;
+		std::function<void(const boost::system::error_code&, size_t)> collect = [&](const boost::system::error_code& read_error, size_t size)
+		{
+			append(size);
+			if (!read_error && !exited)
+			{
+				output.async_read_some(boost::asio::buffer(buffer), collect);
+			}
+		};
+		output.async_read_some(boost::asio::buffer(buffer), collect);
 
 		const auto group = process.id();
 		boost::asio::steady_timer timeout_timer(io_context);
@@ -148,7 +202,9 @@ auto TaskExecutor::execute(const TaskDefinition& task,
 		process.async_wait(
 			[&](const boost::system::error_code& wait_error, int)
 			{
+				exited = true;
 				timeout_timer.cancel();
+				output.cancel();
 
 				if (wait_error)
 				{
@@ -161,27 +217,39 @@ auto TaskExecutor::execute(const TaskDefinition& task,
 		// 태스크가 끝난 뒤에도 남은 자손이 결과 파일을 바꾸거나 자원을 계속 쓰지 못하게 합니다.
 		::kill(-group, SIGKILL);
 
+		// 그룹을 벗어난 자손이 쓰기 끝을 계속 열어 두거나 쓸 수 있으므로, 파이프가 닫히기를 기다리지 않고 남아 있던 내용만 읽습니다.
+		::fcntl(output.native_handle(), F_SETFL, O_NONBLOCK);
+		for (size_t drained = 0; drained < max_pipe_bytes;)
+		{
+			const auto size = ::read(output.native_handle(), buffer.data(), buffer.size());
+			if (size <= 0)
+			{
+				break;
+			}
+			append((size_t)size);
+			drained += (size_t)size;
+		}
+		// 바이트 단위 절단은 멀티바이트 문자를 쪼개 invalid UTF-8을 만든다. 그 값이 상태 문서에
+		// 실리면 JSON을 UTF-8로 디코딩하는 클라이언트(Python 인터페이스)가 조회 시 실패한다.
+		// 절단이 발생한 경우에만 선두의 continuation byte(10xxxxxx)를 버려 경계를 맞춘다
+		while (truncated && !tail.empty() && ((unsigned char)tail.front() & 0xC0) == 0x80)
+		{
+			tail.erase(0, 1);
+		}
+
 		// 신호로 끝난 태스크를 같은 값의 종료 코드와 구분하도록 셸 관례(128 + 신호 번호)를 따릅니다.
 		const auto status = process.native_exit_code();
 		result.exit_code = WIFSIGNALED(status) ? 128 + WTERMSIG(status) : process.exit_code();
 	}
 	catch (const boost::system::system_error& error)
 	{
-		std::fclose(stdout_file);
-
 		// what()에는 빌드 환경의 소스 경로가 포함됩니다.
 		return std::unexpected(std::format("cannot execute task [{}]: {}", task.name, error.code().message()));
 	}
 	catch (const std::exception& exception)
 	{
-		std::fclose(stdout_file);
-
 		return std::unexpected(std::format("cannot execute task [{}]: {}", task.name, exception.what()));
 	}
-
-	// 태스크가 경로를 링크나 FIFO로 바꿔도 다른 파일을 공개하거나 멈추지 않도록 열어 둔 파일에서 읽습니다.
-	result.stdout_tail = read_stdout_tail(stdout_file);
-	std::fclose(stdout_file);
 
 	if (result.timed_out)
 	{
@@ -200,42 +268,4 @@ auto TaskExecutor::resolve_executable(const std::string& executable) const -> st
 	}
 
 	return std::filesystem::path(root_path_) / path;
-}
-
-auto TaskExecutor::read_stdout_tail(std::FILE* stdout_file) const -> std::string
-{
-	std::string tail;
-	if (std::fseek(stdout_file, 0, SEEK_END) != 0)
-	{
-		return tail;
-	}
-
-	const auto file_size = std::ftell(stdout_file);
-	const auto read_size = std::min(file_size, stdout_tail_bytes);
-	if (read_size <= 0 || std::fseek(stdout_file, file_size - read_size, SEEK_SET) != 0)
-	{
-		return tail;
-	}
-
-	tail.resize((size_t)read_size);
-	tail.resize(std::fread(tail.data(), 1, tail.size(), stdout_file));
-
-	// 바이트 단위 절단은 멀티바이트 문자를 쪼개 invalid UTF-8을 만든다. 그 값이 상태 문서에
-	// 실리면 JSON을 UTF-8로 디코딩하는 클라이언트(Python 인터페이스)가 조회 시 실패한다.
-	// 절단이 발생한 경우에만 선두의 continuation byte(10xxxxxx)를 버려 경계를 맞춘다
-	if (read_size < file_size)
-	{
-		size_t offset = 0;
-		while (offset < tail.size() && ((unsigned char)tail[offset] & 0xC0) == 0x80)
-		{
-			offset += 1;
-		}
-
-		if (offset > 0)
-		{
-			tail.erase(0, offset);
-		}
-	}
-
-	return tail;
 }

@@ -48,7 +48,7 @@ RUN cmake -S . -B build -G Ninja \
         -DVCPKG_TARGET_TRIPLET="$(cat /vcpkg_triplet)" \
         -DBUILD_SHARED_LIBS=OFF \
     && cmake --build build -j"$(nproc)" \
-    && ctest --test-dir build --output-on-failure
+    && ctest --test-dir build --output-on-failure --no-tests=error
 
 FROM ubuntu:24.04 AS runtime
 
@@ -59,6 +59,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         libstdc++6 \
         bash \
         coreutils \
+        perl-base \
         tini \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --create-home --shell /usr/sbin/nologin taskforge

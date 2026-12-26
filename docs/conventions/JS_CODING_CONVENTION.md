@@ -3,16 +3,16 @@
 | 항목 | 내용 |
 |---|---|
 | 문서 ID | YTF-CONV-JS-001 |
-| 버전 | 1.2.2 |
+| 버전 | 1.2.3 |
 | 기준 표준 | 프로젝트 코드 규약; 체크아웃 설정·API 확인 |
 | 작성일 | 2026-11-07 (현행화 판) |
-| 최종 수정일 | 2026-12-25 |
+| 최종 수정일 | 2026-12-26 |
 | 상태 | Active — 사용자 승인 여부를 뜻하지 않음 |
-| 대상 커밋 | `0847c9d` |
+| 대상 커밋 | `ebbd720` |
 
 ## 현재 적용 상태
 
-대상은 `Interface/js`입니다. Docker/CI는 Node 22, package.json은 NestJS 11, TypeScript는 strict 설정입니다. build·lint·Prettier format:check·Jest 게이트가 있고 npm audit는 CI 미도입 규약입니다. JobsService는 기존 @Inject 토큰과 Pick으로 사용 메서드만 요구하며, 테스트의 어댑터 이중 단언을 제거했습니다. Redis는 HTTP drain 이후 onApplicationShutdown에서 닫습니다. JSON 파서는 원문을 보존하며 크기를 65,536바이트로 제한합니다. 컨트롤러에서 원문의 UTF-8 유효성을 확인합니다(`Interface/js/src/main.ts:16`, `Interface/js/src/jobs/jobs.controller.ts:32`).
+대상은 `Interface/js`입니다. Docker/CI는 Node 22, package.json은 NestJS 11, TypeScript는 strict 설정입니다. build·lint·Prettier format:check·Jest 게이트가 있고 npm audit는 CI 미도입 규약입니다. JobsService는 기존 @Inject 토큰과 Pick으로 사용 메서드만 요구하며, 테스트의 어댑터 이중 단언을 제거했습니다. Redis는 HTTP drain 이후 onApplicationShutdown에서 닫습니다. JSON 파서는 원문을 보존하며 크기를 65,536바이트로 제한합니다. 컨트롤러에서 원문의 UTF-8 유효성을 확인합니다(`Interface/js/src/main.ts:17`, `Interface/js/src/jobs/jobs.controller.ts:32`).
 
 yirang-taskforge의 `Interface/js`(NestJS 기반 REST API, TypeScript strict)에 적용하는 코딩 규약입니다. 원본 가이드라인 저장소(`basic-ai-agent-guideline`)에 JS/TS 규약이 없어 Go/Python 규약 문서의 형식·원칙(계층 분리, 소비자 측 인터페이스, 경계에서만 HTTP 변환, 툴체인 게이트)을 준용하여 신규 작성했습니다.
 
@@ -29,7 +29,7 @@ yirang-taskforge의 `Interface/js`(NestJS 기반 REST API, TypeScript strict)에
   - `npm run build` — `tsc` 컴파일 에러 0
   - `npm run lint` — ESLint(typescript-eslint) 에러 0
   - `npm run format:check` — Prettier 검사
-  - `npm test` — Jest 서비스·Redis 연결·본문 검증·readiness·shutdown 회귀
+  - `npm test` — Jest 서비스·설정·Redis 연결·본문 검증·readiness·shutdown 회귀
 - 포매터: Prettier (ESLint와 충돌 없는 구성, `eslint-config-prettier`).
 
 ## TypeScript 규칙 [핵심]
@@ -55,7 +55,7 @@ Interface/js/
 │   │   └── dto/             # 요청/응답 DTO (class-validator)
 │   ├── health/              # /healthz, /readyz
 │   └── infra/               # 인프라 어댑터: s3.service.ts, sqs.service.ts, redis.service.ts
-├── test/                    # Jest 서비스·Redis 연결·본문 검증·health·HTTP shutdown 회귀
+├── test/                    # Jest 서비스·설정·Redis 연결·본문 검증·health·HTTP shutdown 회귀
 ├── package.json / tsconfig.json / eslint.config.mjs / .prettierrc
 └── Dockerfile
 ```
@@ -83,7 +83,7 @@ Interface/js/
 - DI는 생성자 주입만 사용합니다. `@Inject()` 토큰은 인프라 어댑터 교체 지점에만 사용합니다.
 - 예외는 도메인 계층에서 도메인 에러로 던지고, HTTP 변환(`HttpException`)은 컨트롤러/예외 필터에서만 수행합니다(서비스 계층에서 `HttpException` 금지 — Python 규약의 "HTTP 변환은 API 계층에서만"과 동일 원칙).
 - 응답은 시스템 공통 envelope `{success, data, error:{code,message}}`를 따릅니다.
-- graceful shutdown: `app.enableShutdownHooks()`를 켜고, 인프라 연결은 HTTP 요청 drain 이후에 정리합니다. Nest의 `OnModuleDestroy`는 HTTP close 이전이므로 Redis 종료에는 `OnApplicationShutdown`을 사용합니다(T-011 완료).
+- graceful shutdown: `app.enableShutdownHooks()`를 켜고, 인프라 연결은 HTTP 요청 drain 이후에 정리합니다. 종료 신호 뒤의 응답에는 `Connection: close`를 붙여 이미 열린 연결로 요청이 계속 들어오지 않게 합니다. Nest의 `OnModuleDestroy`는 HTTP close 이전이므로 Redis 종료에는 `OnApplicationShutdown`을 사용합니다(T-011 완료).
 
 ## 비동기 규칙
 
@@ -143,3 +143,4 @@ Interface/js/
 | 1.2.0 | 2026-11-07 | Pick 주입·HTTP drain 이후 종료·Prettier 게이트와 테스트 범위 반영 |
 | 1.2.1 | 2026-12-23 | 원문 검증과 기동 설정 검사 대상 반영 |
 | 1.2.2 | 2026-12-25 | Jest 회귀 범위와 원문 검증의 근거 행 번호 갱신 |
+| 1.2.3 | 2026-12-26 | 종료 신호 뒤 연결 처리와 Jest 회귀 범위, 근거 행 번호 갱신 |

@@ -80,6 +80,9 @@ export class RedisService implements OnApplicationShutdown {
       commandTimeout: REDIS_COMMAND_TIMEOUT_MS,
       // commandTimeout은 연결을 닫지 않으므로, 응답이 끊긴 연결은 socketTimeout으로 버리고 새로 연결한다
       socketTimeout: REDIS_COMMAND_TIMEOUT_MS,
+      // ioredis는 SELECT가 거부돼도 DB 0으로 계속하므로, 그 연결로 명령을 보내기 전에 끊는다
+      reconnectOnError: (error: Error & { command?: { name: string } }) =>
+        error.command?.name === 'select',
       maxRetriesPerRequest: 2,
       lazyConnect: true,
     });

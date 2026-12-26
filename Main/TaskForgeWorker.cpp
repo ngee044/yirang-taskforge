@@ -246,7 +246,6 @@ namespace
 
 		auto inputs(void) const -> std::filesystem::path { return root / "inputs"; }
 		auto outputs(void) const -> std::filesystem::path { return root / "outputs"; }
-		auto stdout_log(void) const -> std::filesystem::path { return root / "stdout.log"; }
 	};
 }
 
@@ -278,6 +277,10 @@ auto TaskForgeWorker::start(void) -> std::expected<void, std::string>
 	running_.store(true);
 
 	task_executor_ = std::make_unique<TaskExecutor>(configurations_->task_whitelist(), configurations_->root_path(), configurations_->default_timeout_sec());
+	for (const auto& warning : task_executor_->whitelist_warnings())
+	{
+		Logger::handle().write(LogTypes::Warning, warning);
+	}
 	task_dlq_ = std::make_unique<TaskDLQ>(configurations_->dlq_path(), configurations_->dlq_max_retry_count());
 
 	auto pool_created = create_thread_pool();
@@ -801,7 +804,7 @@ auto TaskForgeWorker::process_job(JobState& state, const boost::json::object& me
 	{
 		return lease;
 	}
-	auto executed = task_executor_->execute(definition.value(), arguments, temp_dir.inputs(), temp_dir.outputs(), temp_dir.stdout_log(), timeout_sec, job_id);
+	auto executed = task_executor_->execute(definition.value(), arguments, temp_dir.inputs(), temp_dir.outputs(), timeout_sec, job_id);
 	if (!executed)
 	{
 		return handle_processing_failure(state, message, message_body, executed.error());
@@ -932,7 +935,8 @@ auto TaskForgeWorker::download_inputs(JobState& state, const boost::json::object
 			{
 				if (!*downloaded)
 				{
-					return std::unexpected(std::format("cannot save input [{}]", object_key));
+					const bool full = std::filesystem::space(inputs_dir, error).available == 0;
+					return std::unexpected(std::format("cannot save input [{}]{}", object_key, full ? ": no space left on device" : ""));
 				}
 				succeeded = true;
 				break;

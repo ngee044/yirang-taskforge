@@ -62,6 +62,8 @@ async def lifespan(app: FastAPI):
     settings.validate_required()
 
     logging.basicConfig(level=settings.log_level.upper())
+    # botocore는 debug에서 업로드 URL의 서명을 남긴다
+    logging.getLogger("botocore").setLevel(max(logging.INFO, logging.getLogger().level))
 
     app.state.s3_repo = S3Repository(settings.aws_region, settings.aws_endpoint_url, settings.s3_bucket)
     app.state.sqs_repo = SQSRepository(settings.aws_region, settings.aws_endpoint_url, settings.sqs_request_queue_url)
@@ -110,7 +112,9 @@ def create_app() -> FastAPI:
             return failure("request_too_large", "request exceeds 65536 bytes", status_code=413)
         code = "not_found" if exc.status_code == 404 else "http_error"
 
-        return failure(code, str(exc.detail), status_code=exc.status_code)
+        response = failure(code, str(exc.detail), status_code=exc.status_code)
+        response.headers.update(exc.headers or {})
+        return response
 
     # 도메인 예외 → HTTP 변환은 이 경계에서만 수행한다
     @app.exception_handler(JobNotFoundError)
@@ -138,10 +142,13 @@ def create_app() -> FastAPI:
     # 인프라 예외(Redis/boto3 등)도 스택을 노출하지 않고 envelope로 응답한다
     # ServerErrorMiddleware는 응답 후 예외를 다시 던져 uvicorn이 traceback을 남긴다.
     # 여기서도 traceback을 남기면 건마다 중복되므로 한 줄만 기록한다(%r: str()이 빈 TimeoutError 대비)
+    # uvicorn은 이때 응답을 보낸 뒤 연결을 닫으므로, 클라이언트가 같은 연결에 다음 요청을 보내지 않도록 미리 알린다
     @app.exception_handler(Exception)
     async def unhandled_error(_: Request, exc: Exception):
         logger.error("unhandled error: %r", exc)
-        return failure("internal_error", "internal error", status_code=500)
+        response = failure("internal_error", "internal error", status_code=500)
+        response.headers["Connection"] = "close"
+        return response
 
     return app
 

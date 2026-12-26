@@ -204,7 +204,7 @@ SQS_REQUEST_QUEUE_URL=... AWS_ENDPOINT_URL=http://localhost:4566 npm start
 
 | 대상 | 명령 |
 |---|---|
-| C++ | `./build.sh && ctest --test-dir build --output-on-failure` |
+| C++ | `./build.sh && ctest --test-dir build --output-on-failure --no-tests=error` |
 | C++ 포맷 | `clang-format-19 --dry-run --Werror Main/*.cpp Main/*.h Tests/*.cpp` |
 | Go | `test -z "$(gofmt -l .)" && go build ./... && go vet ./... && go test -race ./...` |
 | Python | `.venv/bin/ruff check . ../../Tests/*.py && .venv/bin/ruff format --check . ../../Tests/*.py && .venv/bin/pytest` |
@@ -218,11 +218,11 @@ Go/Python/JS 명령은 해당 `Interface/` 서비스 디렉터리에서, 나머�
 
 ## 새 태스크 추가하기
 
-1. `Main/tasks/`에 실행 파일을 추가하고 실행 권한을 부여합니다(예시 `chmod +x Main/tasks/example.sh`). 태스크는 `<executable> <inputs_dir> <outputs_dir> [args...]` 순서로 호출되며 결과를 `outputs_dir` 바로 아래에 쓰고 성공 시 0으로 종료해야 합니다. 하위 디렉터리에 쓴 파일, 작업 디렉터리 밖의 파일을 가리키거나 대상이 없는 링크, UTF-8이 아닌 파일명은 제공할 수 없어 작업이 실패합니다. 워커 이미지에서는 태스크가 `/app/tasks`에 파일을 만들거나 바꿀 수 없으므로, 이력이나 캐시는 `/tmp`나 실행 사용자(uid 1001)가 쓸 수 있는 볼륨에 둡니다. 태스크가 끝나면 같은 프로세스 그룹에 남은 하위 프로세스도 종료됩니다. `setsid`로 그룹을 벗어난 프로세스는 정리하지 않습니다.
+1. `Main/tasks/`에 실행 파일을 추가하고 실행 권한을 부여합니다(예시 `chmod +x Main/tasks/example.sh`). 태스크는 `<executable> <inputs_dir> <outputs_dir> [args...]` 순서로 호출되며 결과를 `outputs_dir` 바로 아래에 쓰고 성공 시 0으로 종료해야 합니다. 하위 디렉터리에 쓴 파일, 작업 디렉터리 밖의 파일을 가리키거나 대상이 없는 링크, UTF-8이 아닌 파일명은 제공할 수 없어 작업이 실패합니다. 워커 이미지에서는 태스크가 `/app/tasks`에 파일을 만들거나 바꿀 수 없으므로, 이력이나 캐시는 `/tmp`나 실행 사용자(uid 1001)가 쓸 수 있는 볼륨에 둡니다. 태스크가 끝나면 같은 프로세스 그룹에 남은 하위 프로세스도 종료됩니다. `setsid`로 그룹을 벗어난 프로세스는 정리하지 않습니다. 그 프로세스가 계속 실행돼야 하면 표준 출력과 표준 오류를 다른 곳으로 돌립니다. 태스크가 끝난 뒤에 쓰면 받는 쪽이 없어 SIGPIPE로 종료될 수 있습니다.
 2. 실행 환경에 맞는 설정의 `task_whitelist`에 `name`과 워커 실행 파일 기준의 상대 경로 `executable`(예시 `tasks/example.sh`)을 등록합니다.
    - **로컬**에서는 `Main/task_forge_worker_configurations.json`을 수정합니다. 프로젝트 루트에서 `./build.sh`를 다시 실행해 설정과 태스크를 `build/out/`에 복사한 뒤 `./build/out/TaskForgeWorker`를 재기동합니다.
    - **Compose**에서는 `docker/config/task_forge_worker_configurations.json`을 수정합니다. 기존 스택이 실행 중이면 `docker/`에서 `docker compose up -d --build --no-deps --force-recreate worker`를 실행합니다. 새 이미지의 `/app/tasks/`에 태스크가 포함되고 워커만 교체됩니다.
-3. `GET /api/v1/tasks`에서 새 태스크가 카탈로그에 표시되는지 확인합니다.
+3. 작업을 한 건 접수해 `done`이 되는지 확인합니다. 카탈로그(`GET /api/v1/tasks`)는 등록한 이름을 그대로 보여 줄 뿐 실행할 수 있는지는 알려 주지 않습니다. 워커는 시작할 때 파일이 없거나 실행 권한이 없는 항목을 `task [...] cannot be executed` 경고로, 이름이 겹치는 항목을 `is registered more than once` 경고로 남깁니다.
 
 워커는 기존 인자 순서를 유지하고 환경변수 `TASKFORGE_JOB_ID`로 작업 ID를 전달합니다. 외부 시스템을 변경하는 태스크는 같은 ID의 요청을 여러 번 받더라도 효과가 한 번만 남도록 구현해야 합니다. 화이트리스트에 없는 태스크 요청은 재시도 없이 `failed`로 확정됩니다.
 

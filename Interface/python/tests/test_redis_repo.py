@@ -8,11 +8,15 @@ from collections.abc import Awaitable, Callable
 
 from app.repositories.redis_repo import RedisRepository
 
-_HELLO = b"%3\r\n+server\r\n+redis\r\n+version\r\n+7.4.0\r\n+proto\r\n:3\r\n"
 
+async def _with_redis(
+    answer: Callable[[], Awaitable[bytes]], check: Callable[[RedisRepository], Awaitable[None]]
+) -> list[bytes]:
+    """GET마다 answer()를 보내는 서버에 연결해 check를 실행한다. 빈 응답이면 연결을 끊는다.
 
-async def _with_redis(answer: Callable[[], Awaitable[bytes]], check: Callable[[RedisRepository], Awaitable[None]]):
-    """GET마다 answer()를 보내는 서버에 연결해 check를 실행한다. 빈 응답이면 연결을 끊는다."""
+    서버가 받은 명령 이름을 순서대로 반환한다.
+    """
+    commands = []
 
     async def serve(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         while line := await reader.readline():
@@ -21,7 +25,8 @@ async def _with_redis(answer: Callable[[], Awaitable[bytes]], check: Callable[[R
                 size = int((await reader.readline())[1:])
                 word = (await reader.readexactly(size + 2))[:-2]
                 name = name if index else word.upper()
-            reply = _HELLO if name == b"HELLO" else await answer() if name == b"GET" else b"+OK\r\n"
+            commands.append(name)
+            reply = await answer() if name == b"GET" else b"+OK\r\n"
             if not reply:
                 break
             writer.write(reply)
@@ -34,6 +39,7 @@ async def _with_redis(answer: Callable[[], Awaitable[bytes]], check: Callable[[R
     finally:
         await repo.close()
         server.close()
+    return commands
 
 
 def test_requests_beyond_the_connection_limit_wait_their_turn():
@@ -64,3 +70,15 @@ def test_a_dropped_connection_is_retried():
         assert await repo.get("job") == "second"
 
     asyncio.run(_with_redis(answer, check))
+
+
+def test_a_new_connection_sends_only_the_request():
+    """연결할 때 왕복이 늘면 응답이 느린 Redis에서 새 연결의 첫 호출이 제한 시간을 넘는다."""
+
+    async def answer() -> bytes:
+        return b"+value\r\n"
+
+    async def check(repo: RedisRepository) -> None:
+        assert await repo.get("job") == "value"
+
+    assert asyncio.run(_with_redis(answer, check)) == [b"GET"]

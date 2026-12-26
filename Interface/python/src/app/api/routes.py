@@ -15,7 +15,7 @@ from fastapi import APIRouter, Path, Request
 from fastapi.responses import JSONResponse
 
 from app.api.envelope import failure, success
-from app.schemas.jobs import CreateJobRequest
+from app.schemas.jobs import CreateJobRequest, ErrorResponse
 from app.services.job_service import JobService
 
 router = APIRouter()
@@ -23,6 +23,9 @@ logger = logging.getLogger("taskforge")
 
 _started_at = time.monotonic()
 _READINESS_TIMEOUT_SEC = 3.0
+
+# FastAPI가 문서화하는 기본 422 형식은 실제 응답과 다르다
+_VALIDATION_ERROR = {422: {"model": ErrorResponse, "description": "Validation Error"}}
 
 # 계약 A-1이 규정한 UUID 형식
 _JOB_ID_PATTERN = r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
@@ -32,7 +35,7 @@ def _service(request: Request) -> JobService:
     return request.app.state.job_service
 
 
-@router.post("/api/v1/jobs", status_code=202)
+@router.post("/api/v1/jobs", status_code=202, responses=_VALIDATION_ERROR)
 async def create_job(request: Request, body: CreateJobRequest) -> JSONResponse:
     keys = request.headers.getlist("idempotency-key")
     key = keys[0].lower() if keys else ""
@@ -44,7 +47,7 @@ async def create_job(request: Request, body: CreateJobRequest) -> JSONResponse:
     return success(result.model_dump(), status_code=202)
 
 
-@router.get("/api/v1/jobs/{job_id}")
+@router.get("/api/v1/jobs/{job_id}", responses=_VALIDATION_ERROR)
 async def get_job(
     request: Request,
     # 상태 문서의 Redis 키가 job_id이므로 형식을 검증하지 않으면 task_catalog 등
