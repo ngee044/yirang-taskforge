@@ -59,6 +59,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         libstdc++6 \
         bash \
         coreutils \
+        perl-base \
         tini \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --create-home --shell /usr/sbin/nologin taskforge
