@@ -3,12 +3,12 @@
 | 항목 | 내용 |
 |---|---|
 | 문서 ID | YTF-SAD-001 |
-| 버전 | 3.3.0 |
+| 버전 | 3.4.0 |
 | 기준 표준 | ISO/IEC/IEEE 42010:2022 |
 | 작성일 | 2026-11-07 (현행화 판) |
-| 최종 수정일 | 2026-12-26 |
+| 최종 수정일 | 2026-12-27 |
 | 상태 | Active — 사용자 승인 여부를 뜻하지 않음 |
-| 대상 커밋 | `ebbd720` |
+| 대상 커밋 | `7058f3c` |
 
 ## 1. 범위와 관점
 
@@ -38,9 +38,9 @@ flowchart LR
 | Python API | FastAPI → JobService → 저장소 Protocol | `Interface/python/src/app/services/job_service.py:62` `create_job` |
 | JS API | NestJS Controller → JobsService → 주입된 인프라 서비스 | `Interface/js/src/jobs/jobs.service.ts:62` `createJob` |
 | 워커 | 설정·연결·소비·종료 | `Main/TaskForgeWorker.cpp:269` `start` |
-| 발행 처리 | 입력 확인, 만료 정리, 최초 발행·복구와 실행 재시도 송신 | `Main/JobDispatcher.cpp:224` `process_one`, `:91` `send_message` |
+| 발행 처리 | 입력 확인, 만료 정리, 최초 발행·복구와 실행 재시도 송신 | `Main/JobDispatcher.cpp:234` `process_one`, `:101` `send_message` |
 | 상태·임대 | 조건부 전이와 임대 갱신 | `Main/JobState.cpp:111` `save`, `:166` `refresh` |
-| 완료 기록 | S3 기록 조회·검증·조건부 저장 | `Main/CompletionStore.cpp:19` `find`, `:83` `record` |
+| 완료 기록 | S3 기록 조회·검증·조건부 저장 | `Main/CompletionStore.cpp:21` `find`, `:52` `parse`, `:92` `record` |
 | JSON 직렬화 | 태스크 출력처럼 UTF-8이 아닐 수 있는 값을 치환해 저장 | `Main/JsonText.cpp:19` `serialize` |
 | 실행기 | 화이트리스트 조회, 자식 환경·프로세스·출력 관리 | `Main/TaskExecutor.cpp:105` `execute` |
 | DLQ 파일 | 실패 횟수 저장·백로그 집계 | `Main/TaskDLQ.cpp:27` `record_failure` |
@@ -53,7 +53,7 @@ flowchart LR
 
 1. API는 작업 ID와 업로드 URL을 생성하고 Redis에서 `queued`, 계약 B 본문을 담은 발행 대기, 다음 시도 시각과 선택적 재요청 기록을 원자적으로 예약합니다. 같은 `Idempotency-Key`가 이미 있으면 원래 요청과 비교해 응답을 재사용하거나 409를 반환합니다. 구현은 Go `Interface/golang/internal/repository/redisrepo/redisrepo.go:95`, Python `Interface/python/src/app/repositories/redis_repo.py:79`, JS `Interface/js/src/infra/redis.service.ts:102`입니다.
 2. 입력이 없으면 API가 즉시 발행을 시도합니다. SDK가 성공하고 응답에 비어 있지 않은 `MessageId`가 있으면 대기 기록을 제거합니다. 응답이 손상됐거나 200에서 ID가 누락된 경우, 4xx에서 서비스 오류 코드를 확인할 수 없는 경우에는 발행 대기를 유지합니다. 발행 거절이 확정되면 원래 대기와 최초 상태가 모두 유지된 경우에만 `failed`로 전환하고 해당 재요청 키를 해제합니다. 거절을 반영한 경우에만 500 `create_failed`를 반환합니다. 워커의 선완료나 결과 불명 시에는 202와 작업 ID를 반환합니다.
-3. 입력이 있으면 API가 202와 PUT URL을 반환합니다. 워커의 `JobDispatcher`는 Redis 정렬 집합에서 확인할 시각이 된 작업을 하나씩 선점합니다. `input_keys`(`Main/JobDispatcher.cpp:62`)로 작업 ID와 설정 버킷, 입력·출력 경로를 확인한 후 `inputs_ready`(`:168`)로 각 객체의 존재와 도착 시각을 검사합니다. 누락되거나 S3 조회가 실패한 작업은 다음 확인 시각만 예약하므로 준비된 작업이 먼저 발행될 수 있습니다. 최초 발행 복구는 §3.4를 따릅니다.
+3. 입력이 있으면 API가 202와 PUT URL을 반환합니다. 워커의 `JobDispatcher`는 Redis 정렬 집합에서 확인할 시각이 된 작업을 하나씩 선점합니다. `input_keys`(`Main/JobDispatcher.cpp:72`)로 작업 ID와 설정 버킷, 입력·출력 경로를 확인한 후 `inputs_ready`(`:178`)로 각 객체의 존재와 도착 시각을 검사합니다. 누락되거나 S3 조회가 실패한 작업은 다음 확인 시각만 예약하므로 준비된 작업이 먼저 발행될 수 있습니다. 최초 발행 복구는 §3.4를 따릅니다.
 
 API별 구현 차이로 결과가 달라지지 않도록 다음을 맞춥니다. Go와 Python은 HTML 문자나 비 ASCII 문자를 이스케이프하지 않아 메시지 크기가 늘지 않게 하고, 세 API 모두 SQS가 거절하는 U+FFFE·U+FFFF만 이스케이프합니다(`Interface/golang/internal/service/job.go:246`). JS는 깊게 중첩된 본문을 검증하다가 난 호출 스택 오류를 400으로 바꿉니다(`Interface/js/src/common/body-validation.pipe.ts:7`). Python은 전역 주소 대신 버킷이 있는 리전의 주소로 서명합니다(`Interface/python/src/app/repositories/s3_repo.py:16`). 다른 리전의 버킷이 전역 주소로 온 업로드를 거절할 수 있기 때문입니다.
 
@@ -67,10 +67,10 @@ API별 구현 차이로 결과가 달라지지 않도록 다음을 맞춥니다.
 
 | 순서 | 조건과 처리 | 근거 |
 |---|---|---|
-| 1. 재수신 판정 | `running`과 일치하는 완료 기록이 있으면 이전 실행 임대가 남아도 결과를 복구합니다. 조회 실패는 ACK를 보류합니다. 손상됐거나 다른 요청의 기록은 다시 읽어도 복구할 수 없으므로 재시도 없이 `failed`로 종결합니다. | `Main/TaskForgeWorker.cpp:696` |
+| 1. 재수신 판정 | `running`과 일치하는 완료 기록이 있으면 이전 실행 임대가 남아도 결과를 복구합니다. 조회 실패는 ACK를 보류합니다. 요청과의 일치 여부, 선택 항목인 `enqueued_at`의 자료형과 UTF-8, 출력 이름의 UTF-8과 중복 등을 서명 전에 확인합니다. 손상됐거나 다른 요청의 기록은 재시도 없이 `failed`로 종결합니다. | `Main/TaskForgeWorker.cpp:696`·`:712`, `Main/CompletionStore.cpp:52` |
 | 2. 실행 선점 | `process_job`은 화이트리스트 등록을 확인하고 `running`과 임대 토큰을 한 번에 저장합니다. 다른 임대가 있으면 실행하지 않습니다. | `Main/TaskForgeWorker.cpp:734`, `Main/JobState.cpp:14` |
-| 3. 완료 재확인 | 선점 직전에 다른 워커가 결과를 저장했거나 상태 TTL이 만료된 경우를 위해 임대 획득 후 완료 기록을 확인합니다. 기록이 없을 때만 §3.3을 실행합니다. | `Main/TaskForgeWorker.cpp:757`, `Main/CompletionStore.cpp:19` |
-| 4. 결과 저장 | 모든 출력 업로드 성공 후 S3에 작업별 완료 기록을 조건부로 저장합니다. 출력이 없어도 저장합니다. | `Main/TaskForgeWorker.cpp:822`, `Main/CompletionStore.cpp:83` |
+| 3. 완료 재확인 | 선점 직전에 다른 워커가 결과를 저장했거나 상태 TTL이 만료된 경우를 위해 임대 획득 후 완료 기록을 확인합니다. 기록이 없을 때만 §3.3을 실행합니다. | `Main/TaskForgeWorker.cpp:757`, `Main/CompletionStore.cpp:21` |
+| 4. 결과 저장 | 모든 출력 업로드 성공 후 S3에 작업별 완료 기록을 조건부로 저장합니다. 출력이 없어도 저장합니다. | `Main/TaskForgeWorker.cpp:822`, `Main/CompletionStore.cpp:92` |
 | 5. 종결·복구 | `complete_job`이 결과 파일명으로 URL을 서명하고 `done`을 쓴 뒤 DLQ 항목을 제거합니다. 정상 완료와 복구가 같은 절차를 사용합니다. | `Main/TaskForgeWorker.cpp:852` |
 
 `JobState::save`(`Main/JobState.cpp:111`)는 기존 JSON 객체에 변경 사항을 병합하고 TTL을 적용합니다. 갱신 목록에 `null`로 명시한 키만 삭제합니다(`Main/JobState.cpp:115–124`). `contract_fields`(`Main/TaskForgeWorker.cpp:154–171`)는 메시지에 문자열로 제공된 `task.name`과 `enqueued_at`을 각각 `task_name`과 `enqueued_at`으로 복원합니다. 직접 발행한 메시지는 `enqueued_at`을 생략할 수 있습니다. Redis의 키 부재와 오류는 구분합니다. 상태의 원문·임대 또는 발행 선점 정보가 달라지면 덮어쓰지 않습니다. 실행 소유자는 상태 TTL이 지나도 임대가 유효하면 종결할 수 있습니다.
@@ -89,9 +89,17 @@ API별 구현 차이로 결과가 달라지지 않도록 다음을 맞춥니다.
 
 ### 3.4 실패와 재시도
 
-**송신 결과 판정**에는 세 API와 워커가 동일한 `MessageId` 기준을 사용합니다. API는 SDK가 제공한 HTTP 상태와 서비스 오류 코드를 함께 확인해 거절 여부를 판정합니다(Go `Interface/golang/internal/repository/sqsrepo/producer.go:55`, Python `Interface/python/src/app/repositories/sqs_repo.py:47`, JS `Interface/js/src/infra/sqs.service.ts:71`). CppToolkit의 송신 래퍼는 응답 ID를 반환하지 않아 워커의 `JobDispatcher::send_message`가 AWS SDK를 직접 호출합니다(`Main/JobDispatcher.cpp:91`·`:108`). CppToolkit은 계속 SQS 소비를 처리합니다. 최초 발행은 확인할 수 없을 때 재전송하며, 실행 실패에 따른 재발행은 확인할 수 없으면 기존 재발행 실패 절차로 처리합니다.
+**송신 결과 판정**에는 세 API와 워커가 동일한 `MessageId` 기준을 사용합니다. API는 SDK가 제공한 HTTP 상태와 서비스 오류 코드를 함께 확인해 거절 여부를 판정합니다(Go `Interface/golang/internal/repository/sqsrepo/producer.go:55`, Python `Interface/python/src/app/repositories/sqs_repo.py:47`, JS `Interface/js/src/infra/sqs.service.ts:71`). CppToolkit의 송신 래퍼는 응답 ID를 반환하지 않아 워커의 `JobDispatcher::send_message`가 AWS SDK를 직접 호출합니다(`Main/JobDispatcher.cpp:101`·`:118`). CppToolkit은 계속 SQS 소비를 처리합니다. 최초 발행은 확인할 수 없을 때 재전송하며, 실행 실패에 따른 재발행은 확인할 수 없으면 기존 재발행 실패 절차로 처리합니다.
 
-**최초 발행**은 `JobDispatcher::process_one`(`Main/JobDispatcher.cpp:224`)이 복구합니다. 작업 ID별 선점과 대기 원문을 대조하고 입력 준비가 확인되면 업로드 기한을 지운 뒤 송신을 시작합니다. 응답이 유실되어도 정상 입력을 만료 대상으로 오인하지 않기 위해서입니다. 전송에 성공하거나 실행 워커가 선점하면 대기 기록을 제거합니다. 만료된 미완료 작업은 먼저 실패로 기록하고 `cleanup`을 남겨 정리 도중 중단돼도 같은 입력 키의 삭제를 재개합니다. 해석할 수 없는 기록, S3 조회 실패, 정리 실패는 경고를 남기고 바로 다음 작업을 처리하므로 다른 작업의 발행을 늦추지 않습니다(`:227`). `next_due`(`:128`)는 120초 안에 발행해야 하는 작업을 업로드를 기다리는 작업보다 먼저 고릅니다. 업로드를 기다리는 작업은 지난번에 없던 파일부터 확인해 이미 올라온 파일을 매번 다시 조회하지 않으며, 모든 파일이 있어야 발행합니다. 내용이 그대로인 대기 문서는 다시 저장하지 않습니다. 시각·시도 간격과 실패 사유는 [계약 B](API.md#최초-발행과-복구)에 명시합니다.
+**최초 발행**은 `JobDispatcher::process_one`(`Main/JobDispatcher.cpp:234`)이 복구합니다. 작업 ID별 선점과 대기 원문을 대조하고 입력 준비가 확인되면 업로드 기한을 지운 뒤 송신을 시작합니다. 응답이 유실되어도 정상 입력을 만료 대상으로 오인하지 않기 위해서입니다. 전송에 성공하거나 실행 워커가 선점하면 대기 기록을 제거합니다. 만료된 미완료 작업은 먼저 실패로 기록하고 `cleanup`을 남겨 정리 도중 중단돼도 같은 입력 키의 삭제를 재개합니다. 해석할 수 없는 기록, S3 조회 실패, 정리 실패는 경고를 남기고 바로 다음 작업을 처리하므로 다른 작업의 발행을 늦추지 않습니다(`:237`). `next_due`(`:138`)는 120초 안에 발행해야 하는 작업을 업로드를 기다리는 작업보다 먼저 고릅니다. 업로드를 기다리는 작업은 지난번에 없던 파일부터 확인해 이미 올라온 파일을 매번 다시 조회하지 않으며, 모든 파일이 있어야 발행합니다. 내용이 그대로인 대기 문서는 다시 저장하지 않습니다. 시각·시도 간격과 실패 사유는 [계약 B](API.md#최초-발행과-복구)에 명시합니다.
+
+**손상된 발행 대기**는 다음 순서로 구분합니다. 처리 기준은 [계약 C](API.md#계약-c--redis-문서)에 따릅니다.
+
+| 단계 | 처리와 보존 대상 | 구현 |
+|---|---|---|
+| 조회·선점 | `MGET`으로 후보를 읽고 Lua에서 기한과 키 자료형을 다시 확인합니다. 대기 키가 없는 항목만 목록에서 제거합니다. 대기 키가 남아 있으면 다음 확인 시각을 30초 뒤로 정합니다. 실행 임대가 문자열이면 대기 원문과 토큰을 보존한 채 다음 항목으로 넘어갑니다. 대기·상태·임대의 자료형 오류는 경고를 남기고 건너뜁니다. | `Main/JobDispatcher.cpp:33`·`:43`·`:156`·`:256`·`:265` |
+| 기한 종결 | 초를 밀리초로 바꿀 수 있는 두 기한을 확인한 뒤 시도 횟수와 본문을 읽습니다. 기한을 확보하지 못하면 대기 시간을 두지 않습니다. 원문이 빈 문자열이어도 선점 점수와 원문을 함께 대조해 상태를 저장합니다. | `Main/JobDispatcher.cpp:287`·`:350`·`:360`, `Main/JobState.cpp:18` |
+| 입력 정리 | 정리 표시를 시도 횟수보다 먼저 읽습니다. `queued`에 표시만 있으면 객체를 보존합니다. 실패 후 정리할 입력을 검증할 수 없으면 대기 원문을 유지해 나중에 삭제를 재개합니다. | `Main/JobDispatcher.cpp:285`·`:323`·`:327`·`:426` |
 
 **실행 재시도**에서는 스키마 위반, 미등록 태스크와 복구할 수 없는 완료 기록을 제외합니다. `handle_processing_failure`(`Main/TaskForgeWorker.cpp:1058`)가 실행·파일 처리 실패 시 `record_failure`(`Main/TaskDLQ.cpp:27`)를 호출합니다. 메시지 `dlq_try_count`, 로컬 `try_count`, 상태의 `retry_count` 중 가장 큰 값에 1을 더하고, 범위 초과와 파일 쓰기·닫기 실패를 확인합니다. 가시성 시간이 지나 다시 받은 원본에는 횟수가 없고 로컬 파일은 다른 워커에 있을 수 있으므로, 상태의 값으로도 상한을 유지합니다. 상태에 남길 실패 사유와 종료 코드·마지막 출력은 `failure_fields`(`Main/TaskForgeWorker.cpp:175`)가 만듭니다. 기본 3회까지 지수 백오프와 지터를 적용한 뒤 `queued`를 저장하고 새 횟수를 담아 재발행합니다(`Main/TaskForgeWorker.cpp:1105`·`:1120`). 네 번째 실패, DLQ 기록 오류, 재발행 실패는 `failed`로 종결합니다. 상태 저장 후 `remove`(`Main/TaskDLQ.cpp:80`)로 해당 DLQ 파일 삭제를 시도합니다.
 
@@ -155,7 +163,7 @@ LocalStack 초기화는 새 버킷의 `taskforge/receipts/`에 14일 만료 규�
 
 API `/healthz`는 프로세스 생존을, `/readyz`는 Redis·SQS·S3 가용성을 점검합니다. 세 API 모두 점검 세 개를 동시에 시작하고 3초로 제한합니다(`Interface/golang/internal/http/handlers/health.go:38`, `Interface/python/src/app/api/routes.py:78`, `Interface/js/src/health/health.controller.ts:31`). 하나라도 실패하면 503 `not_ready`로 응답합니다. 외부에서 측정한 HTTP 전체 시간은 [STP](STP.md) IT-12에서 다룹니다.
 
-Go는 `slog` JSON 핸들러, Python은 `logging`, JS는 NestJS `Logger`, 워커는 CppToolkit `Logger`를 사용합니다(`Interface/golang/cmd/api/main.go:112`, `Interface/python/src/app/main.py:64`, `Interface/js/src/main.ts:37`, `Main/main.cpp:59`). 발행 처리의 송신 결과에는 ID·시도 횟수·경과 밀리초를 기록합니다(`Main/JobDispatcher.cpp:416`·`:424`). 전체 서비스의 공통 JSON 필드 규약은 아직 충족하지 못했습니다.
+Go는 `slog` JSON 핸들러, Python은 `logging`, JS는 NestJS `Logger`, 워커는 CppToolkit `Logger`를 사용합니다(`Interface/golang/cmd/api/main.go:112`, `Interface/python/src/app/main.py:64`, `Interface/js/src/main.ts:37`, `Main/main.cpp:59`). 발행 처리의 송신 결과에는 ID·시도 횟수·경과 밀리초를 기록합니다(`Main/JobDispatcher.cpp:466`·`:474`). 전체 서비스의 공통 JSON 필드 규약은 아직 충족하지 못했습니다.
 
 ## 5. 아키텍처 결정
 
@@ -198,3 +206,4 @@ Go는 `slog` JSON 핸들러, Python은 `logging`, JS는 NestJS `Logger`, 워커�
 | 3.1.0 | 2026-12-25 | ADR-20·21과 파일 스트리밍·정체 제한, 제공할 수 없는 출력과 완료 기록의 종결, 발행 기록 분리, API의 연결·종료 제한, 컨테이너 파일 제한 반영 |
 | 3.2.0 | 2026-12-25 | 연결이 끊겨 다시 보낸 접수를 세 API가 같은 방법으로 처리하는 내용과 남은 500의 조건 반영 |
 | 3.3.0 | 2026-12-26 | ADR-22–24와 종료할 때의 메시지·선점 반환, 발행 대기의 처리 순서, 태스크 출력 수집, API의 종료 응답과 Redis 연결 설정, 가시성 변경 권한 반영 |
+| 3.4.0 | 2026-12-27 | §3.2·3.4의 완료 기록 판정, 발행 선점 시 실행 임대 확인과 만료 입력 정리 절차, 구현 위치 갱신 |

@@ -3,12 +3,12 @@
 | 항목 | 내용 |
 |---|---|
 | 문서 ID | YTF-ARCH-001 |
-| 버전 | 2.0.2 |
+| 버전 | 2.0.3 |
 | 기준 표준 | ISO/IEC/IEEE 42010:2022 |
 | 작성일 | 2026-11-07 (현행화 판) |
-| 최종 수정일 | 2026-12-26 |
+| 최종 수정일 | 2026-12-27 |
 | 상태 | Active — 사용자 승인 여부를 뜻하지 않음 |
-| 대상 커밋 | `ebbd720` |
+| 대상 커밋 | `7058f3c` |
 
 ## 1. 현재 적용 프로파일
 
@@ -38,7 +38,7 @@
 | 실행 임대·카탈로그 | 워커가 관리합니다. | 실행은 작업 ID와 토큰으로 조정하며 API에는 카탈로그만 공개합니다. |
 | S3 객체 | 클라이언트가 발급된 URL로 업로드하고 워커가 만료 입력을 정리하며 결과와 완료 기록을 저장합니다. | 완료 기록 경로는 예약합니다. API의 상태 조회는 Redis만 읽습니다. |
 
-근거는 `Interface/golang/internal/service/job.go:131`, `Interface/python/src/app/services/job_service.py:62`, `Interface/js/src/jobs/jobs.service.ts:62`, `Main/JobDispatcher.cpp:224`, `Main/JobState.cpp:14`, `Main/CompletionStore.cpp:83`입니다.
+근거는 `Interface/golang/internal/service/job.go:131`, `Interface/python/src/app/services/job_service.py:62`, `Interface/js/src/jobs/jobs.service.ts:62`, `Main/JobDispatcher.cpp:234`, `Main/JobState.cpp:14`, `Main/CompletionStore.cpp:92`입니다.
 
 ## 3. 계약과 신뢰성
 
@@ -78,3 +78,4 @@ API `/healthz`와 `/readyz`는 생존과 의존성 준비를 구분합니다. �
 | 2.0.0 | 2026-12-23 | 접수·발행 확인과 대기, 실행 임대·결과 복구의 소유권과 배포 순서, Redis·AWS 시간 제한 반영 |
 | 2.0.1 | 2026-12-25 | 종료 요청 후 출력 전송 중단 시점과 근거 행 번호 갱신 |
 | 2.0.2 | 2026-12-26 | 종료할 때 메시지와 발행 선점을 되돌리는 원칙과 근거 행 번호 갱신 |
+| 2.0.3 | 2026-12-27 | 발행 대기 처리와 완료 기록 저장의 구현 위치 갱신 |
