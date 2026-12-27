@@ -8,6 +8,8 @@
 
 #include <format>
 #include <iterator>
+#include <string_view>
+#include <unordered_set>
 
 namespace
 {
@@ -64,10 +66,17 @@ auto CompletionStore::parse(const std::string& raw, const boost::json::object& m
 		{
 			return std::unexpected("completion receipt belongs to another request");
 		}
+		if (const auto* enqueued = receipt.if_contains("enqueued_at"); enqueued && (!enqueued->is_string() || !JsonText::is_utf8(enqueued->as_string())))
+		{
+			return corrupted;
+		}
+		std::unordered_set<std::string_view> names;
 		for (const auto& file : receipt.at("outputs").as_array())
 		{
 			const auto& name = file.as_string();
-			if (name.empty() || name == "." || name == ".." || name.find('/') != boost::json::string::npos || name.find('\0') != boost::json::string::npos)
+			const std::string_view filename(name.data(), name.size());
+			if (filename.empty() || filename == "." || filename == ".." || filename.find('/') != std::string_view::npos || filename.find('\0') != std::string_view::npos
+				|| !JsonText::is_utf8(filename) || !names.insert(filename).second)
 			{
 				return corrupted;
 			}

@@ -3,16 +3,18 @@
 | 항목 | 내용 |
 |---|---|
 | 문서 ID | YTF-VER-001 |
-| 버전 | 2.6.0 |
+| 버전 | 2.7.0 |
 | 기준 표준 | ISO/IEC/IEEE 29119-3:2021 |
 | 작성일 | 2026-11-07 (현행화 판) |
-| 최종 수정일 | 2026-12-26 |
+| 최종 수정일 | 2026-12-27 |
 | 상태 | Active — 사용자 승인 여부를 뜻하지 않음 |
-| 대상 커밋 | `ebbd720` |
+| 대상 커밋 | `7058f3c` |
 
 ## 1. 검증 대상과 환경
 
-2026-12-26(KST)에 [PR #9](https://github.com/ngee044/yirang-taskforge/pull/9)의 `7e68fd8..ebbd720`를 검증했습니다. 그 뒤의 커밋은 문서만 바꿉니다. §2는 `ebbd720`의 결과이고, 결함을 재현하고 수정한 과정은 §4의 [동작 시험](#동작-시험)에 있습니다. §4의 [장애·경계 시험](#장애경계-시험)과 [접수 재전송](#접수-재전송)은 2026-12-24~25에 검증한 [PR #7](https://github.com/ngee044/yirang-taskforge/pull/7)의 `58a5517..0847c9d`와 [PR #8](https://github.com/ngee044/yirang-taskforge/pull/8)의 `38d5c53..c6852ba`에 대한 기록입니다. §3과 §4의 나머지는 2026-12-22~23에 검증한 [PR #6](https://github.com/ngee044/yirang-taskforge/pull/6)의 `d50d729..9912846`에 대한 기록입니다.
+2026-12-27(KST)의 `f76f3b0..7058f3c` 변경은 [§6](#6-발행-대기와-완료-기록-회귀)에서 다룹니다. §1–5는 아래에 명시한 이전 검증의 결과입니다.
+
+2026-12-26(KST)에 [PR #9](https://github.com/ngee044/yirang-taskforge/pull/9)의 `7e68fd8..ebbd720`를 검증했습니다. 해당 PR에서 이후 커밋은 문서만 바꿨습니다. §2는 `ebbd720`의 결과이고, 결함을 재현하고 수정한 과정은 §4의 [동작 시험](#동작-시험)에 있습니다. §4의 [장애·경계 시험](#장애경계-시험)과 [접수 재전송](#접수-재전송)은 2026-12-24~25에 검증한 [PR #7](https://github.com/ngee044/yirang-taskforge/pull/7)의 `58a5517..0847c9d`와 [PR #8](https://github.com/ngee044/yirang-taskforge/pull/8)의 `38d5c53..c6852ba`에 대한 기록입니다. §3과 §4의 나머지는 2026-12-22~23에 검증한 [PR #6](https://github.com/ngee044/yirang-taskforge/pull/6)의 `d50d729..9912846`에 대한 기록입니다.
 
 PR #9는 CppToolkit을 `a3392056`에서 `07af808`로 올립니다. 이 버전의 CppToolkit은 새 efsw API를 사용하므로 vcpkg 기준도 `7066011e`에서 `40f3c709`로 바꿨습니다. 워커가 사용하는 라이브러리의 버전은 다음과 같이 달라집니다. hiredis 1.3.0과 lz4 1.10.0은 그대로이고, 세 API의 의존성은 Python의 `redis` 하한을 5.2에서 7.4.1로 올린 것만 다릅니다. 갱신 범위에는 CppToolkit `main`에 먼저 있던 커밋 5개(Network·RabbitMQ·Logger 수정, Redis 샘플 등)도 포함되며, 워커는 이 중 Logger를 사용합니다.
 
@@ -218,6 +220,70 @@ IT-62는 접수 스크립트의 첫 줄을 빼거나 재요청 키 확인 뒤로
 - 입력 길이 비교로 같은 길이의 내용 손상까지 검출할 수 없습니다. macOS에서 기존 CMake CMP0167 경고 3건이 있었고 링크 단계에서 정적 라이브러리 중복 경고가 관찰됐습니다.
 - Python 잠금 파일·mypy, Go 추가 린터, CI의 독립 `npm audit` 단계는 미도입입니다.
 
+## 6. 발행 대기와 완료 기록 회귀
+
+2026-12-27(KST)에 `main`의 `f76f3b0`과 워커 3개 파일·격리 시험 2개 파일을 수정한 작업 트리를 비교했습니다. API 구현과 CppToolkit은 바꾸지 않았습니다. 루프백에 포트를 연 별도 Compose에서 LocalStack 3과 Redis 7을 사용했습니다. 수정 전 워커로 확장한 발행·복구 시험을 실행하면 각각 `dispatch metadata`와 `bad receipt` 대기에서 시간 초과로 종료 코드 1이었습니다. 대기·상태의 자료형 오류를 먼저 시정한 워커에서도 IT-68에 실행 임대를 추가하면 `invalid attempt postponed` 대기에서 시간 초과로 발행 시험이 종료 코드 1을 반환했습니다.
+
+### 6.1 장애 재현과 시정 확인
+
+| 조건 | 수정 전 관측 | 수정 후 관측 | 회귀 근거 |
+|---|---|---|---|
+| Redis 목록 형태의 대기 키 12건 또는 상태 키 12건 뒤에 발행 기한이 지난 작업을 각각 등록 | `failed`까지 각각 12.15초·12.11초 | 1차 시정 후 0.10초·0.16초, 임대 검사까지 반영한 뒤 0.16초·0.10초. 매회 목록 12건 보존 | IT-68은 세 종류의 목록과 문자열 임대를 함께 주입(`Tests/dispatch_probe.py:416`) |
+| 빈 대기 원문, 발행 시한 누락, 잘못된 시도 횟수, 접수 시각 생략·숫자 | `queued`가 남거나 기존 시각이 숫자로 바뀜 | 실패 사유와 기존 시각 유지, 대기 원문과 예약 제거 | IT-68 · SPR-043 |
+| `queued`에 정리 표시, `failed`에 다른 버킷 또는 손상된 시도 횟수 | 대기 중 입력 삭제. 실패 후 버킷이 다르면 정리 예약 소실. 1차 시정 뒤에도 `attempts="bad"`이면 예약 소실 | 대기 중 입력 보존. 실패 후 두 오류 모두 정리 예약과 원문 보존. 오류를 바로잡고 점수를 0으로 바꾸면 입력을 정리하고 최초 실패 사유 유지 | IT-69 · SPR-044(`Tests/dispatch_probe.py:487`) |
+| S3 완료 기록의 접수 시각이 숫자이거나 잘못된 UTF-8, 출력명이 중복이거나 잘못된 UTF-8 | `done`으로 복구하고 중복 출력에는 URL 2개 발급 | 손상된 기록은 URL 없이 `failed`. 시각이 없는 정상 기록은 메시지 시각을 유지하고 `done` 복구 | IT-48 · SPR-045(`Tests/worker_recovery_test.py:406`) |
+
+**실행 임대 보조 시험**에서는 발행 기한이 지난 12건에 실행 임대를 넣고 임대가 없는 정상 형식의 만료 작업을 그 뒤에 등록했습니다. 아래 시간은 등록부터 잰 값입니다. 선점 시 임대를 확인하도록 고친 뒤에는 앞의 12건을 보류하면서 뒤 작업을 `failed`로 종결했습니다(`Main/JobDispatcher.cpp:41`·`:43`·`:44`·`:45`·`:256`). 보류한 작업의 예약 점수는 바꾸지 않았습니다.
+
+| 선행 12건의 임대 | 임대 검사 추가 전 뒤 작업 종결 | 검사 추가 후 뒤 작업 종결 | 선행 작업의 재처리 |
+|---|---|---|---|
+| Redis 목록 | ASan+UBSan 12.21초 | ASan+UBSan 0.21초 | 잘못된 임대 키를 삭제한 뒤 등록 기준 30.42초에 12건 모두 `failed`, 대기 키·예약 제거 |
+| 문자열 토큰, TTL 25초 | ASan+UBSan 12.35초 | ASan+UBSan 0.27초, TSan 0.73초 | 두 실행 모두 23초에 토큰과 대기 기록 12건 유지. TTL 만료 후 등록 기준 ASan+UBSan 30.45초, TSan 30.78초에 12건 모두 `failed`, 대기 키·예약 제거 |
+
+각 시간은 별도 실행에서 한 번씩 관측했습니다. 같은 계측 환경의 전후 수치는 지연 원인이 해소됐는지 확인하는 데 사용했습니다. 처리 시간 보장이나 운영 환경의 성능 분포를 나타내지는 않습니다. 정규 IT-68은 문자열 임대를 직접 해제한 뒤 예약 점수를 0으로 바꾸고, IT-69도 정리 재검사를 앞당깁니다.
+
+**대기 키와 입력 정리 보조 시험**에서는 실행 임대 검사를 추가하기 전에 두 작업을 함께 등록하고 워커가 정한 예약 점수와 시스템 시각을 그대로 두었습니다. 등록부터 단조 시계로 측정했고 종료 코드는 0이었습니다. 아래 두 관측은 정규 시험 수에 더하지 않았습니다.
+
+| 조건 | 등록 후 경과 시간과 결과 | 구현 근거 |
+|---|---|---|
+| 자료형 오류로 선점이 연기된 대기 키를 Redis 목록에서 빈 문자열로 교체 | 30.18초에 빈 원문을 손상 기록으로 판정해 `failed`로 종결하고 예약과 대기 키 제거 | `Main/JobDispatcher.cpp:26`·`:41`·`:45`·`:360` |
+| `failed`·`cleanup=true`인 작업의 `attempts`를 `"bad"`에서 정수 1로 복구 | 285초에 입력·대기 원문·예약 유지. 300.22초에 입력·대기 키·예약 제거, 최초 실패 사유 `upload expired` 유지 | `Main/JobDispatcher.cpp:27`·`:285`·`:329`·`:428` |
+
+### 6.2 빌드와 자동 회귀 결과
+
+아래 명령은 모두 종료 코드 0입니다. 시험 수는 등록 / 실행 / 통과 / 실패 / 건너뜀 순서입니다. 격리 시험은 `PASS`로 시작하는 시나리오 단위로 집계했습니다. Go와 TypeScript는 변경 없는 API를 검사한 결과입니다.
+
+| 대상 | 실행 명령과 환경 | 결과 |
+|---|---|---|
+| 워커 | macOS arm64 `./build.sh`, clang-format 19.1.7 `--dry-run --Werror Main/*.cpp Main/*.h Tests/*.cpp`, `ctest --test-dir build --output-on-failure --no-tests=error` | 빌드·형식 검사 성공, CTest 6 / 6 / 6 / 0 / 0 |
+| 워커 이미지 | Linux arm64, `docker/Dockerfile.worker`의 빌드 단계에서 CTest 실행 | 6 / 6 / 6 / 0 / 0 |
+| Go 1.27.5 | `gofmt -l .`, `go build ./...`, `go vet ./...`, `go test -race -v -count=1 ./...` | 형식 위반 0건, 최상위 20 / 20 / 20 / 0 / 0, 하위 22 / 22 / 22 / 0 / 0 |
+| Python 3.14.11 | `.venv/bin/ruff check . ../../Tests/*.py`, `.venv/bin/ruff format --check . ../../Tests/*.py`, `.venv/bin/python -m pytest -q` | 26 / 26 / 26 / 0 / 0. 기존 `StarletteDeprecationWarning` 1건 |
+| TypeScript · Node 26.15.1 | `npm run build`, `npm run lint`, `npm run format:check`, `npm test` | Jest 7개 스위트, 26 / 26 / 26 / 0 / 0. CI의 Node 22와 버전 차이 |
+| 통합 | `bash docker/scripts/e2e_test.sh` | 58 / 58 / 58 / 0 / 0 |
+| 발행 | `Interface/python/.venv/bin/python -u Tests/dispatch_test.py` | 20 / 20 / 20 / 0 / 0 |
+| 복구 | `Interface/python/.venv/bin/python -u Tests/worker_recovery_test.py` | 19 / 19 / 19 / 0 / 0 |
+| 전송 | `Interface/python/.venv/bin/python -u Tests/transfer_test.py` | 9 / 9 / 9 / 0 / 0 |
+
+CI에서 사용하는 언어 버전으로도 Linux arm64 컨테이너에서 각 API를 별도로 검증했습니다. 아래 명령의 종료 코드는 모두 0입니다. 같은 시험을 다른 환경에서 반복한 결과이므로 위 통과 건수와 합산하지 않습니다.
+
+| 대상 | 실행 위치와 명령 | 결과 |
+|---|---|---|
+| Go 1.24.13 | `Interface/golang`에서 `cmd`·`internal`의 Go 파일에 `gofmt -l` 적용, `go build ./...`, `go vet ./...`, `go test -race -count=1 -v ./...`. 임시 사본에 `go mod vendor`로 준비한 의존성을 사용했습니다. | 형식 위반 0건, 최상위 20건·하위 22건 전부 통과 |
+| Python 3.12.16 | `Interface/python`의 격리 환경에서 `pip install -e '.[dev]'`, `ruff check . ../../Tests/*.py`, `ruff format --check . ../../Tests/*.py`, `pytest -q` | 26건 전부 통과, Starlette 사용 중단 경고 1건 |
+| Node 22.24.0 · npm 10.9.9 | `Interface/js` 사본에서 `npm ci`, `npm run build`, `npm run lint`, `npm run format:check`, `npm test` | 7개 스위트 26건 전부 통과, 설치 중 `inflight`와 `glob` 사용 중단 경고 |
+
+실행 임대 검사 추가 후 전송 시험의 128 MiB 업로드·다운로드는 20 MiB/s 설정에서 37.1초가 걸렸고 워커의 최대 메모리 사용량은 22 MiB였습니다. 이번 변경으로 실제 AWS와 원격 CI에서 실행한 결과는 없습니다. [STP](STP.md)의 기존 수동 시험은 해당 실행 시점의 결과를 유지합니다.
+
+### 6.3 계측 빌드와 호스트 워커 검증
+
+실행 임대 검사 추가 후 macOS arm64에서 두 계측 빌드를 각각 검사했습니다. 호스트에서 워커를 실행하고 Docker의 Redis·LocalStack·세 API에 연결했습니다. 두 환경 모두 CTest와 E2E의 종료 코드는 0이고 복구 4건과 손상·호환 조건 10건의 결과가 검증한 기준과 일치했습니다. §6.2의 시험 수에 합산하지 않습니다.
+
+| 계측 방식 | 적용 범위 | CTest | E2E | SIGTERM 뒤 워커 종료 코드 |
+|---|---|---|---|---|
+| ASan+UBSan | 프로젝트·CppToolkit은 `-fsanitize=address,undefined`, vcpkg 의존 포트는 ASan 적용 | 6/6 | 58/58 | 0 |
+| TSan | 프로젝트·CppToolkit에 `-fsanitize=thread` 적용, 의존 포트는 기존 빌드 사용 | 6/6 | 58/58 | 0 |
+
 ## 변경 이력
 
 | 버전 | 일자 | 변경 |
@@ -230,3 +296,4 @@ IT-62는 접수 스크립트의 첫 줄을 빼거나 재요청 키 확인 뒤로
 | 2.4.0 | 2026-12-25 | 장애·경계·동시성 조건의 수정 전후 비교, 최종 이미지의 자동·수동 시험 결과, 병합 전 리뷰와 새 한계 반영. 이전 결과는 PR #6의 기록으로 구분 |
 | 2.5.0 | 2026-12-25 | PR #8의 접수 재전송 수정과 최종 시험 결과, 실행 환경 반영 |
 | 2.6.0 | 2026-12-26 | PR #9의 동작 시험 전후 비교, 라이브러리 버전 변화와 최종 시험 결과, 새 한계 반영 |
+| 2.7.0 | 2026-12-27 | 발행 대기·입력 정리·완료 기록의 수정 전후, 실행 임대 검증과 계측 빌드, 격리 회귀 검사와 예약 시각을 유지한 보조 시험, CI 언어 버전의 API 검사 결과 추가 |

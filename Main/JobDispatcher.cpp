@@ -15,6 +15,7 @@
 #include <chrono>
 #include <format>
 #include <iterator>
+#include <limits>
 #include <random>
 #include <utility>
 
@@ -31,14 +32,23 @@ namespace
 	// ZSET 점수를 다음 시도 시각으로 사용합니다. 도중에 워커가 종료돼도 항목이 남습니다.
 	constexpr char claim[] = R"(
 local due = redis.call('ZSCORE', KEYS[1], KEYS[2])
-if not due or tonumber(due) > tonumber(ARGV[1]) then return 0 end
+if not due or tonumber(due) > tonumber(ARGV[1]) then return {0, ''} end
+local kind = redis.call('TYPE', KEYS[3]).ok
+if kind == 'none' then
+    redis.call('ZREM', KEYS[1], KEYS[2])
+    return {0, ''}
+end
 redis.call('ZADD', KEYS[1], ARGV[2], KEYS[2])
-return 1
+local state = redis.call('TYPE', KEYS[2]).ok
+local lease = redis.call('TYPE', KEYS[4]).ok
+if lease == 'string' then return {0, ''} end
+if kind ~= 'string' or (state ~= 'none' and state ~= 'string') or lease ~= 'none' then return {-1, ''} end
+return {1, redis.call('GET', KEYS[3])}
 )";
 
 	constexpr char advance[] = R"(
 if redis.call('ZSCORE', KEYS[1], KEYS[2]) ~= ARGV[1] then return 0 end
-if (redis.call('GET', KEYS[3]) or '') ~= ARGV[2] then return 0 end
+if redis.call('GET', KEYS[3]) ~= ARGV[2] then return 0 end
 if ARGV[3] == '' then
     redis.call('DEL', KEYS[3])
     redis.call('ZREM', KEYS[1], KEYS[2])
@@ -239,7 +249,12 @@ auto JobDispatcher::process_one(void) -> std::expected<bool, std::string>
 		const auto& id = *next_id;
 		const auto now = now_ms();
 		auto lease_until = now + dispatch_lease_ms;
-		if (redis_.eval<long long>(claim, { StorageKeys::dispatch, id }, { std::to_string(now), std::to_string(lease_until) }) == 0)
+		const auto key = std::format("{}{}", StorageKeys::pending, id);
+		// 대기 키가 없을 때만 목록에서 제거합니다. 빈 문자열은 종결해야 할 손상 기록입니다.
+		const auto lease = std::format("{}{}", StorageKeys::lease, id);
+		auto [claimed, raw]
+			= redis_.eval<std::pair<long long, std::string>>(claim, { StorageKeys::dispatch, id, key, lease }, { std::to_string(now), std::to_string(lease_until) });
+		if (claimed == 0)
 		{
 			return true;
 		}
@@ -247,44 +262,72 @@ auto JobDispatcher::process_one(void) -> std::expected<bool, std::string>
 		{
 			return skip("invalid dispatch ID");
 		}
-		const auto key = std::format("{}{}", StorageKeys::pending, id);
-		auto raw = redis_.get(key).value_or("");
+		if (claimed < 0)
+		{
+			return skip(std::format("invalid dispatch, job state or lease type [{}]", id));
+		}
 		auto update = [&](const std::string& next, int64_t due = 0) -> bool
 		{ return redis_.eval<long long>(advance, { StorageKeys::dispatch, id, key }, { std::to_string(lease_until), raw, next, std::to_string(due) }) != 0; };
-		if (raw.empty())
-		{
-			update("");
-			return true;
-		}
 		boost::json::object pending;
 		boost::json::object message;
 		std::string body;
 		std::string group;
 		int64_t upload_until = 0;
 		int64_t publish_until = 0;
+		int64_t attempts = 0;
 		bool cleanup = false;
-		std::expected<std::vector<std::string>, std::string> keys;
-		try
+		auto parse_record = [&]() -> std::expected<std::vector<std::string>, std::string>
 		{
-			pending = boost::json::parse(raw).as_object();
-			upload_until = pending.at("upload_until").as_int64();
-			publish_until = pending.at("publish_until").as_int64();
-			group = pending.at("group_id").as_string().c_str();
-			body = pending.at("body").as_string().c_str();
-			message = boost::json::parse(body).as_object();
-			keys = input_keys(message, id, config_.s3_bucket());
-			cleanup = keys && pending.contains("cleanup") && pending.at("cleanup").as_bool();
-		}
-		catch (const std::exception&)
-		{
-			keys = std::unexpected(std::format("invalid dispatch record [{}]", id));
-		}
+			const auto invalid = std::unexpected(std::format("invalid dispatch record [{}]", id));
+			try
+			{
+				pending = boost::json::parse(raw).as_object();
+				const auto* marker = pending.if_contains("cleanup");
+				cleanup = marker && marker->is_bool() && marker->as_bool();
+				const auto upload = pending.at("upload_until").as_int64();
+				const auto publish = pending.at("publish_until").as_int64();
+				constexpr auto max_seconds = std::numeric_limits<int64_t>::max() / 1000;
+				if (upload < 0 || upload > max_seconds - publication_window_sec || publish < 0 || publish > max_seconds)
+				{
+					return invalid;
+				}
+				upload_until = upload;
+				publish_until = publish;
+				attempts = pending.contains("attempts") ? pending.at("attempts").as_int64() : 0;
+				const auto& group_id = pending.at("group_id").as_string();
+				const auto& text = pending.at("body").as_string();
+				if ((marker && !marker->is_bool()) || attempts < 0 || attempts == std::numeric_limits<int64_t>::max() || group_id.empty()
+					|| group_id.find('\0') != boost::json::string::npos || text.find('\0') != boost::json::string::npos)
+				{
+					return invalid;
+				}
+				group = group_id.c_str();
+				body = text.c_str();
+				message = boost::json::parse(body).as_object();
+				return input_keys(message, id, config_.s3_bucket());
+			}
+			catch (const std::exception&)
+			{
+				return invalid;
+			}
+		};
+		auto keys = parse_record();
 
 		JobState state(redis_, config_, id);
 		auto status = state.load();
 		if (!status)
 		{
 			return std::unexpected(status.error());
+		}
+		// 실패 상태와 정리 표시는 함께 저장되므로 대기 중인 작업의 입력은 지우지 않습니다.
+		if (cleanup && *status == "queued")
+		{
+			keys = std::unexpected(std::format("invalid dispatch cleanup [{}]", id));
+		}
+		if (cleanup && !keys && (*status == "failed" || status->empty()))
+		{
+			update(raw, now_ms() + cleanup_retry_ms);
+			return skip(keys.error());
 		}
 		if (!status->empty() && *status != "queued" && !(cleanup && *status == "failed"))
 		{
@@ -298,7 +341,10 @@ auto JobDispatcher::process_one(void) -> std::expected<bool, std::string>
 			if (keys)
 			{
 				updates["task_name"] = message.at("task").as_object().at("name");
-				updates["enqueued_at"] = message.at("enqueued_at");
+				if (const auto* enqueued = message.if_contains("enqueued_at"); enqueued && enqueued->is_string())
+				{
+					updates["enqueued_at"] = *enqueued;
+				}
 			}
 			updates["failure_reason"] = reason;
 			auto saved = state.save("failed", updates, DispatchGuard{ raw, std::to_string(lease_until), next });
@@ -311,8 +357,13 @@ auto JobDispatcher::process_one(void) -> std::expected<bool, std::string>
 		if (!keys)
 		{
 			// 설정이 다른 워커가 처리할 수 있도록 발행 시한까지 기다립니다. 내용을 신뢰할 수 없으므로 입력은 지우지 않습니다.
-			if (now_ms() / 1000 < (upload_until > 0 ? upload_until + publication_window_sec : publish_until))
+			const auto deadline = (upload_until > 0 ? upload_until + publication_window_sec : publish_until) * 1000;
+			if (now_ms() < deadline)
 			{
+				if (deadline < lease_until)
+				{
+					update(raw, deadline);
+				}
 				return skip(keys.error());
 			}
 			auto saved = expire(keys.error(), "");
@@ -395,7 +446,6 @@ auto JobDispatcher::process_one(void) -> std::expected<bool, std::string>
 			return true;
 		}
 
-		auto attempts = pending.contains("attempts") ? pending.at("attempts").as_int64() : 0;
 		pending["attempts"] = ++attempts;
 		auto sending = boost::json::serialize(pending);
 		if (!running_.load())

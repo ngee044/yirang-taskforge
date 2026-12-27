@@ -403,16 +403,46 @@ def main() -> None:
             assert not leftovers, leftovers
             print("PASS: exit codes, signals and unusable output files end in failed with a reason")
 
-            for receipt in (
-                '{"job_id":',
-                '{"job_id":"other","task_name":"success","output_prefix":"x","stdout_tail":"","outputs":[]}',
+            for damage in (
+                None,
+                {"job_id": "other"},
+                {"enqueued_at": 15},
+                {"enqueued_at": "invalid-byte"},
+                {"outputs": ["result.txt", "result.txt"]},
+                {"outputs": ["invalid-byte"]},
+                {},
             ):
                 job = str(uuid.uuid4())
                 uri = f"s3://{bucket}/taskforge/receipts/{job}.json"
-                docker("exec", "-i", localstack, "awslocal", "s3", "cp", "-", uri, stdin=receipt)
+                receipt = {
+                    "job_id": job,
+                    "task_name": "success",
+                    "output_prefix": f"jobs/{job}/outputs/",
+                    "stdout_tail": "from receipt",
+                    "outputs": [],
+                }
+                raw = (
+                    b'{"job_id":'
+                    if damage is None
+                    else json.dumps(receipt | damage).encode().replace(b"invalid-byte", b"\xff")
+                )
+                subprocess.run(
+                    ["docker", "exec", "-i", localstack, "awslocal", "s3", "cp", "-", uri],
+                    input=raw,
+                    check=True,
+                    timeout=60,
+                )
                 send(job, "success")
+                if damage == {}:
+                    wait_for(
+                        lambda job=job: document(job).get("status") == "done" and queue_size() == 0, "valid receipt"
+                    )
+                    assert document(job)["stdout_tail"] == "from receipt"
+                    assert document(job)["enqueued_at"] == "2026-11-07T00:00:00Z"
+                    continue
                 wait_for(lambda job=job: document(job).get("status") == "failed" and queue_size() == 0, "bad receipt")
                 assert "completion receipt" in document(job)["failure_reason"]
+                assert not document(job).get("result_download_url")
             print("PASS: a damaged or foreign completion receipt fails one job without blocking the queue")
 
             find = ("exec", worker_name, "find", configuration["dlq_path"], "-name", "*.json")
