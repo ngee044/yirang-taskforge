@@ -15,7 +15,7 @@ namespace
 local old = redis.call('GET', KEYS[1])
 local owner = redis.call('GET', KEYS[2])
 local pending = redis.call('GET', KEYS[3])
-if ARGV[7] ~= '' and (pending ~= ARGV[7] or redis.call('ZSCORE', KEYS[4], KEYS[1]) ~= ARGV[9]) then return 0 end
+if ARGV[9] ~= '' and (pending ~= ARGV[7] or redis.call('ZSCORE', KEYS[4], KEYS[1]) ~= ARGV[9]) then return 0 end
 if old and old ~= ARGV[1] then return 0 end
 if not old and ARGV[1] ~= '' and owner ~= ARGV[5] then return 0 end
 if ARGV[2] == 'running' then

@@ -413,6 +413,129 @@ def expired_dispatch() -> None:
     print("PASS: expired queue dispatch terminated without creating a second job")
 
 
+def damaged_dispatch_metadata() -> None:
+    dispatch = "taskforge:dispatch"
+    queued_at = "2026-12-24T00:00:00Z"
+    stuck = {}
+    for name in ("taskforge:pending:", "", "taskforge:lease:"):
+        for _ in range(12):
+            other = str(uuid.uuid4())
+            stuck[other] = name + other
+            if name != "taskforge:pending:":
+                db.set("taskforge:pending:" + other, "{")
+            db.lpush(stuck[other], "not a string")
+    leased = [str(uuid.uuid4()) for _ in range(12)]
+    for other in leased:
+        db.set("taskforge:pending:" + other, "{")
+        db.set("taskforge:lease:" + other, "another-worker", ex=60)
+    missing = str(uuid.uuid4())
+    cases = {case: str(uuid.uuid4()) for case in ("omitted", "number", "empty", "deadline", "attempts", "overflow")}
+    for case, job in cases.items():
+        body = {
+            "job_id": job,
+            "mode": "execute",
+            "task": {"name": "success", "arguments": []},
+            "download_s3": [],
+            "output_prefix": f"jobs/{job}/outputs/",
+        }
+        if case == "number":
+            body["enqueued_at"] = 15
+        state = {"job_id": job, "task_name": "success", "status": "queued", "enqueued_at": queued_at}
+        db.set(job, json.dumps(state))
+        entry = {
+            "body": json.dumps(body),
+            "group_id": "request",
+            "upload_until": 0,
+            "publish_until": int(time.time()) - 1,
+        }
+        if case == "deadline":
+            entry["upload_until"] = int(time.time()) + 3600
+            del entry["publish_until"]
+        if case in ("attempts", "overflow"):
+            entry["attempts"] = "bad" if case == "attempts" else 2**63 - 1
+            entry["publish_until"] = int(time.time()) + 4
+        db.set("taskforge:pending:" + job, "" if case == "empty" else json.dumps(entry))
+
+    # 손상 항목 전체를 정상 작업보다 앞에 한 번에 등록합니다.
+    db.zadd(dispatch, {**dict.fromkeys([*stuck, *leased], 0), missing: 1, **dict.fromkeys(cases.values(), 2)})
+    for case in ("attempts", "overflow"):
+        job = cases[case]
+        wait(lambda job=job: (db.zscore(dispatch, job) or 0) > 2, "invalid attempt postponed", timeout=3)
+        assert status(job)["status"] == "queued"
+    wait(lambda: all(status(job)["status"] == "failed" for job in cases.values()), "dispatch metadata", timeout=8)
+    for case, job in cases.items():
+        document = status(job)
+        assert document["enqueued_at"] == queued_at, document
+        reason = "queue delivery unconfirmed" if case in ("omitted", "number") else "invalid dispatch"
+        assert document["failure_reason"].startswith(reason), document
+        assert not db.exists("taskforge:pending:" + job) and db.zscore(dispatch, job) is None
+    assert db.zscore(dispatch, missing) is None and not db.exists(missing)
+    for other, key in stuck.items():
+        assert db.zscore(dispatch, other) > 2
+        assert db.lindex(key, 0) == "not a string"
+    for other in leased:
+        assert db.zscore(dispatch, other) > 2
+        assert db.get("taskforge:lease:" + other) == "another-worker" and db.get("taskforge:pending:" + other) == "{"
+    db.zrem(dispatch, *stuck)
+    db.delete(*stuck, *stuck.values(), *("taskforge:pending:" + other for other in stuck))
+    db.delete(*("taskforge:lease:" + other for other in leased))
+    db.zadd(dispatch, dict.fromkeys(leased, 0))
+    wait(lambda: all(status(other).get("status") == "failed" for other in leased), "lease released")
+    print("PASS: damaged dispatch metadata does not delay expiry or overwrite the admission time")
+
+
+def cleanup_dispatch() -> None:
+    for state in ("queued", "failed"):
+        job = str(uuid.uuid4())
+        key = f"jobs/{job}/inputs/keep.txt"
+        s3.put_object(Bucket=prefix, Key=key, Body=b"keep")
+        body = {
+            "job_id": job,
+            "mode": "execute",
+            "task": {"name": "success", "arguments": []},
+            "download_s3": [{"bucket": prefix if state == "queued" else "other", "key": key, "method": "GET"}],
+            "output_prefix": f"jobs/{job}/outputs/",
+        }
+        pending = "taskforge:pending:" + job
+        entry = {
+            "group_id": "request",
+            "body": json.dumps(body),
+            "cleanup": True,
+            "upload_until": int(time.time()) - 130,
+            "publish_until": 0,
+        }
+        db.set(job, json.dumps({"job_id": job, "status": state, "failure_reason": "upload expired"}))
+        db.set(pending, json.dumps(entry))
+        db.zadd("taskforge:dispatch", {job: 0})
+        if state == "queued":
+            wait(lambda job=job: status(job)["status"] == "failed", "inconsistent cleanup marker")
+            assert status(job)["failure_reason"].startswith("invalid dispatch") and not db.exists(pending)
+            assert s3.get_object(Bucket=prefix, Key=key)["Body"].read() == b"keep"
+            s3.delete_object(Bucket=prefix, Key=key)
+        else:
+            for reason in ("bucket", "attempts"):
+                if reason == "attempts":
+                    body["download_s3"][0]["bucket"] = prefix
+                    entry["body"] = json.dumps(body)
+                    entry["attempts"] = "bad"
+                    db.set(pending, json.dumps(entry))
+                    db.zadd("taskforge:dispatch", {job: 0})
+                wait(
+                    lambda job=job: (db.zscore("taskforge:dispatch", job) or 0) > (time.time() + 60) * 1000,
+                    f"retry cleanup after invalid {reason}",
+                )
+                assert db.get(pending) == json.dumps(entry)
+                assert s3.get_object(Bucket=prefix, Key=key)["Body"].read() == b"keep"
+            del entry["attempts"]
+            db.set(pending, json.dumps(entry))
+            db.zadd("taskforge:dispatch", {job: 0})
+            wait(lambda pending=pending: not db.exists(pending), "resume cleanup")
+            assert s3.list_objects_v2(Bucket=prefix, Prefix=key)["KeyCount"] == 0
+            assert status(job)["failure_reason"] == "upload expired"
+        assert db.zscore("taskforge:dispatch", job) is None
+    print("PASS: cleanup preserves queued inputs and resumes failed jobs with the matching bucket")
+
+
 def invalid_dispatch() -> None:
     key = f"jobs/{uuid.uuid4()}/inputs/keep.txt"
     s3.put_object(Bucket=prefix, Key=key, Body=b"input of another job")
@@ -444,8 +567,6 @@ def invalid_dispatch() -> None:
             stuck = [str(uuid.uuid4()) for _ in range(20)]
             for other in stuck:
                 store(int(time.time()) + 60, job=other)
-            db.delete("taskforge:pending:" + stuck[0])
-            db.lpush("taskforge:pending:" + stuck[0], "not a string")
             for _ in range(12):
                 # 키 없이 조회할 수 없는 SSE-C 객체는 HEAD가 400입니다.
                 other = post("go", with_files("sealed.txt"))["job_id"]
@@ -533,6 +654,8 @@ def main() -> None:
                 boundaries(lang)
             uploads()
             expired_dispatch()
+            damaged_dispatch_metadata()
+            cleanup_dispatch()
             invalid_dispatch()
             lost_replies()
             unfinished.result()
